@@ -6,12 +6,15 @@ package policies
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/go-azure-helpers/lang/pointer"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/common-types/stable"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/policies/stable/rolemanagementpolicy"
 	"github.com/hashicorp/go-azure-sdk/sdk/nullable"
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-provider-azuread/internal/helpers/tf/pluginsdk"
 	"github.com/hashicorp/terraform-provider-azuread/internal/helpers/tf/validation"
 	"github.com/hashicorp/terraform-provider-azuread/internal/sdk"
@@ -363,7 +366,7 @@ func (r GroupRoleManagementPolicyResource) Create() sdk.ResourceFunc {
 				return fmt.Errorf("retrieving existing policy: %v", err)
 			}
 
-			policyUpdate, err := buildPolicyForUpdate(pointer.To(metadata), current.Policy)
+			policyUpdate, err := buildPolicyForUpdate(pointer.To(metadata), current.Policy, true)
 			if err != nil {
 				return fmt.Errorf("building update request: %v", err)
 			}
@@ -472,25 +475,40 @@ func (r GroupRoleManagementPolicyResource) Read() sdk.ResourceFunc {
 				for _, rule := range *policy.Rules {
 					switch pointer.From(rule.UnifiedRoleManagementPolicyRule().Id) {
 					case "Approval_EndUser_Assignment":
-						model.ActivationRules[0].RequireApproval = rule.(stable.UnifiedRoleManagementPolicyApprovalRule).Setting.IsApprovalRequired.GetOrZero()
+						approvalRule, ok := rule.(stable.UnifiedRoleManagementPolicyApprovalRule)
+						if !ok {
+							return fmt.Errorf("unexpected type for Approval_EndUser_Assignment rule: %T", rule)
+						}
 						primaryApprovers := make([]GroupRoleManagementPolicyApprover, 0)
 
-						if rule.(stable.UnifiedRoleManagementPolicyApprovalRule).Setting != nil && rule.(stable.UnifiedRoleManagementPolicyApprovalRule).Setting.ApprovalStages != nil {
-							if approvers := (*rule.(stable.UnifiedRoleManagementPolicyApprovalRule).Setting.ApprovalStages)[0].PrimaryApprovers; approvers != nil {
-								for _, approver := range *approvers {
-									switch {
-									case pointer.From(approver.SubjectSet().ODataType) == "#microsoft.graph.singleUser":
-										primaryApprovers = append(primaryApprovers, GroupRoleManagementPolicyApprover{
-											ID:   approver.(stable.SingleUser).UserId.GetOrZero(),
-											Type: "singleUser",
-										})
-									case pointer.From(approver.SubjectSet().ODataType) == "#microsoft.graph.groupMembers":
-										primaryApprovers = append(primaryApprovers, GroupRoleManagementPolicyApprover{
-											ID:   approver.(stable.GroupMembers).GroupId.GetOrZero(),
-											Type: "groupMembers",
-										})
-									default:
-										return fmt.Errorf("unknown approver type: %s", *approver.SubjectSet().ODataType)
+						if approvalRule.Setting != nil {
+							model.ActivationRules[0].RequireApproval = approvalRule.Setting.IsApprovalRequired.GetOrZero()
+							if approvalRule.Setting.ApprovalStages != nil && len(*approvalRule.Setting.ApprovalStages) > 0 {
+								if approvers := (*approvalRule.Setting.ApprovalStages)[0].PrimaryApprovers; approvers != nil {
+									for _, approver := range *approvers {
+										odataType := pointer.From(approver.SubjectSet().ODataType)
+										switch odataType {
+										case "#microsoft.graph.singleUser":
+											u, ok := approver.(stable.SingleUser)
+											if !ok {
+												return fmt.Errorf("unexpected singleUser approver type: %T", approver)
+											}
+											primaryApprovers = append(primaryApprovers, GroupRoleManagementPolicyApprover{
+												ID:   u.UserId.GetOrZero(),
+												Type: "singleUser",
+											})
+										case "#microsoft.graph.groupMembers":
+											g, ok := approver.(stable.GroupMembers)
+											if !ok {
+												return fmt.Errorf("unexpected groupMembers approver type: %T", approver)
+											}
+											primaryApprovers = append(primaryApprovers, GroupRoleManagementPolicyApprover{
+												ID:   g.GroupId.GetOrZero(),
+												Type: "groupMembers",
+											})
+										default:
+											return fmt.Errorf("unknown approver type: %s", odataType)
+										}
 									}
 								}
 							}
@@ -499,21 +517,24 @@ func (r GroupRoleManagementPolicyResource) Read() sdk.ResourceFunc {
 						model.ActivationRules[0].ApprovalStages = []GroupRoleManagementPolicyApprovalStage{{PrimaryApprovers: primaryApprovers}}
 
 					case "AuthenticationContext_EndUser_Assignment":
-						if rule.(stable.UnifiedRoleManagementPolicyAuthenticationContextRule).ClaimValue.GetOrZero() != "" {
-							model.ActivationRules[0].RequireConditionalAccessContext = rule.(stable.UnifiedRoleManagementPolicyAuthenticationContextRule).ClaimValue.GetOrZero()
+						if authCtxRule, ok := rule.(stable.UnifiedRoleManagementPolicyAuthenticationContextRule); ok && authCtxRule.ClaimValue.GetOrZero() != "" {
+							model.ActivationRules[0].RequireConditionalAccessContext = authCtxRule.ClaimValue.GetOrZero()
 						}
 
 					case "Enablement_Admin_Assignment":
 						model.ActiveAssignmentRules[0].RequireMultiFactorAuth = false
 						model.ActiveAssignmentRules[0].RequireJustification = false
+						model.ActiveAssignmentRules[0].RequireTicketInfo = false
 
-						if enabledRules := rule.(stable.UnifiedRoleManagementPolicyEnablementRule).EnabledRules; enabledRules != nil {
-							for _, enabledRule := range *enabledRules {
+						if enablementRule, ok := rule.(stable.UnifiedRoleManagementPolicyEnablementRule); ok && enablementRule.EnabledRules != nil {
+							for _, enabledRule := range *enablementRule.EnabledRules {
 								switch enabledRule {
 								case "MultiFactorAuthentication":
 									model.ActiveAssignmentRules[0].RequireMultiFactorAuth = true
 								case "Justification":
 									model.ActiveAssignmentRules[0].RequireJustification = true
+								case "Ticketing":
+									model.ActiveAssignmentRules[0].RequireTicketInfo = true
 								}
 							}
 						}
@@ -523,8 +544,8 @@ func (r GroupRoleManagementPolicyResource) Read() sdk.ResourceFunc {
 						model.ActivationRules[0].RequireJustification = false
 						model.ActivationRules[0].RequireTicketInfo = false
 
-						if enabledRules := rule.(stable.UnifiedRoleManagementPolicyEnablementRule).EnabledRules; enabledRules != nil {
-							for _, enabledRule := range *enabledRules {
+						if enablementRule, ok := rule.(stable.UnifiedRoleManagementPolicyEnablementRule); ok && enablementRule.EnabledRules != nil {
+							for _, enabledRule := range *enablementRule.EnabledRules {
 								switch enabledRule {
 								case "MultiFactorAuthentication":
 									model.ActivationRules[0].RequireMultiFactorAuth = true
@@ -624,7 +645,7 @@ func (r GroupRoleManagementPolicyResource) Update() sdk.ResourceFunc {
 				return fmt.Errorf("retrieving %s: expected 1 assignment, got 0", policyId.ID())
 			}
 
-			policyUpdate, err := buildPolicyForUpdate(pointer.To(metadata), current.Policy)
+			policyUpdate, err := buildPolicyForUpdate(pointer.To(metadata), current.Policy, false)
 			if err != nil {
 				return fmt.Errorf("building update request: %v", err)
 			}
@@ -667,7 +688,71 @@ func (r GroupRoleManagementPolicyResource) Delete() sdk.ResourceFunc {
 	}
 }
 
-func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.UnifiedRoleManagementPolicy) (*stable.UnifiedRoleManagementPolicy, error) {
+// attrConfiguredInRawConfig walks a dot-separated Terraform attribute path (e.g.
+// "active_assignment_rules.0.expiration_required") in ResourceData.GetRawConfig()
+// so Create can distinguish an explicit false/empty config value from an omitted one.
+func attrConfiguredInRawConfig(d *pluginsdk.ResourceData, path string) (configured bool, available bool) {
+	raw := d.GetRawConfig()
+	if raw == cty.NilVal || raw.IsNull() || !raw.IsKnown() || !raw.Type().IsObjectType() {
+		return false, false
+	}
+
+	cur := raw
+	for _, seg := range strings.Split(path, ".") {
+		if cur.IsNull() || !cur.IsKnown() {
+			return false, true
+		}
+		ty := cur.Type()
+		switch {
+		case ty.IsObjectType():
+			if !ty.HasAttribute(seg) {
+				return false, true
+			}
+			cur = cur.GetAttr(seg)
+		case ty.IsListType() || ty.IsTupleType():
+			idx, err := strconv.Atoi(seg)
+			if err != nil || idx < 0 || idx >= cur.LengthInt() {
+				return false, true
+			}
+			cur = cur.Index(cty.NumberIntVal(int64(idx)))
+		default:
+			return false, true
+		}
+	}
+
+	if cur.IsNull() || !cur.IsKnown() {
+		return false, true
+	}
+	if cur.Type().IsListType() || cur.Type().IsSetType() || cur.Type().IsTupleType() {
+		return cur.LengthInt() > 0, true
+	}
+	return true, true
+}
+
+func shouldApplyPolicyAttrs(d *pluginsdk.ResourceData, isCreate bool, blockPath string, paths ...string) bool {
+	anyRawAvailable := false
+	for _, p := range paths {
+		if d.HasChange(p) {
+			return true
+		}
+		if isCreate {
+			if configured, available := attrConfiguredInRawConfig(d, p); available {
+				anyRawAvailable = true
+				if configured {
+					return true
+				}
+			}
+		}
+	}
+	// When GetRawConfig is unavailable (e.g. legacy SDK v2 Apply without cty raw config),
+	// fall back to checking whether the enclosing rule block itself was configured on Create.
+	if isCreate && !anyRawAvailable && blockPath != "" && d.HasChange(blockPath) {
+		return true
+	}
+	return false
+}
+
+func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.UnifiedRoleManagementPolicy, isCreate bool) (*stable.UnifiedRoleManagementPolicy, error) {
 	var model GroupRoleManagementPolicyModel
 	if err := metadata.Decode(&model); err != nil {
 		return nil, fmt.Errorf("decoding: %+v", err)
@@ -683,8 +768,9 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		policyRules[*id] = rule
 	}
 	updatedRules := make([]stable.UnifiedRoleManagementPolicyRule, 0)
+	d := metadata.ResourceData
 
-	if metadata.ResourceData.HasChange("eligible_assignment_rules") {
+	if len(model.EligibleAssignmentRules) > 0 && shouldApplyPolicyAttrs(d, isCreate, "eligible_assignment_rules", "eligible_assignment_rules", "eligible_assignment_rules.0.expiration_required", "eligible_assignment_rules.0.expire_after") {
 		rule := stable.UnifiedRoleManagementPolicyExpirationRule{
 			Id:                   pointer.To("Expiration_Admin_Eligibility"),
 			IsExpirationRequired: nullable.Value(model.EligibleAssignmentRules[0].ExpirationRequired),
@@ -693,12 +779,19 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 
 		if existingRule, ok := policyRules["Expiration_Admin_Eligibility"].(stable.UnifiedRoleManagementPolicyExpirationRule); ok {
 			rule.Target = existingRule.Target
+			if model.EligibleAssignmentRules[0].ExpireAfter == "" && existingRule.MaximumDuration.IsSet() {
+				rule.MaximumDuration = existingRule.MaximumDuration
+			}
 		}
 
 		updatedRules = append(updatedRules, rule)
 	}
 
-	if metadata.ResourceData.HasChanges("active_assignment_rules.0.require_multifactor_authentication", "active_assignment_rules.0.require_justification") {
+	if len(model.ActiveAssignmentRules) > 0 && shouldApplyPolicyAttrs(d, isCreate, "active_assignment_rules",
+		"active_assignment_rules.0.require_multifactor_authentication",
+		"active_assignment_rules.0.require_justification",
+		"active_assignment_rules.0.require_ticket_info",
+	) {
 		enabledRules := make([]string, 0)
 		if model.ActiveAssignmentRules[0].RequireMultiFactorAuth {
 			enabledRules = append(enabledRules, "MultiFactorAuthentication")
@@ -722,21 +815,27 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		updatedRules = append(updatedRules, rule)
 	}
 
-	if metadata.ResourceData.HasChanges("active_assignment_rules.0.expiration_required", "active_assignment_rules.0.expire_after") {
+	if len(model.ActiveAssignmentRules) > 0 && shouldApplyPolicyAttrs(d, isCreate, "active_assignment_rules",
+		"active_assignment_rules.0.expiration_required",
+		"active_assignment_rules.0.expire_after",
+	) {
 		rule := stable.UnifiedRoleManagementPolicyExpirationRule{
 			Id:                   pointer.To("Expiration_Admin_Assignment"),
 			IsExpirationRequired: nullable.Value(model.ActiveAssignmentRules[0].ExpirationRequired),
-			MaximumDuration:      nullable.Value(model.ActiveAssignmentRules[0].ExpireAfter),
+			MaximumDuration:      nullable.NoZero(model.ActiveAssignmentRules[0].ExpireAfter),
 		}
 
 		if existingRule, ok := policyRules["Expiration_Admin_Assignment"].(stable.UnifiedRoleManagementPolicyExpirationRule); ok {
 			rule.Target = existingRule.Target
+			if model.ActiveAssignmentRules[0].ExpireAfter == "" && existingRule.MaximumDuration.IsSet() {
+				rule.MaximumDuration = existingRule.MaximumDuration
+			}
 		}
 
 		updatedRules = append(updatedRules, rule)
 	}
 
-	if metadata.ResourceData.HasChange("activation_rules.0.maximum_duration") {
+	if len(model.ActivationRules) > 0 && shouldApplyPolicyAttrs(d, isCreate, "", "activation_rules.0.maximum_duration") {
 		rule := stable.UnifiedRoleManagementPolicyExpirationRule{
 			Id:              pointer.To("Expiration_EndUser_Assignment"),
 			MaximumDuration: nullable.Value(model.ActivationRules[0].MaximumDuration),
@@ -749,7 +848,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		updatedRules = append(updatedRules, rule)
 	}
 
-	if metadata.ResourceData.HasChanges("activation_rules.0.require_approval", "activation_rules.0.approval_stage") {
+	if len(model.ActivationRules) > 0 && shouldApplyPolicyAttrs(d, isCreate, "", "activation_rules.0.require_approval", "activation_rules.0.approval_stage") {
 		rule := stable.UnifiedRoleManagementPolicyApprovalRule{
 			Id: pointer.To("Approval_EndUser_Assignment"),
 			Setting: &stable.ApprovalSettings{
@@ -769,7 +868,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 			return nil, fmt.Errorf("require_approval is true, but no approval_stages are provided")
 		}
 
-		if metadata.ResourceData.HasChange("activation_rules.0.approval_stage") {
+		if shouldApplyPolicyAttrs(d, isCreate, "", "activation_rules.0.approval_stage") {
 			approvalStages := make([]stable.UnifiedApprovalStage, 0)
 
 			for _, stage := range model.ActivationRules[0].ApprovalStages {
@@ -799,7 +898,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		updatedRules = append(updatedRules, rule)
 	}
 
-	if metadata.ResourceData.HasChange("activation_rules.0.required_conditional_access_authentication_context") {
+	if len(model.ActivationRules) > 0 && shouldApplyPolicyAttrs(d, isCreate, "", "activation_rules.0.required_conditional_access_authentication_context") {
 		rule := stable.UnifiedRoleManagementPolicyAuthenticationContextRule{
 			Id:         pointer.To("AuthenticationContext_EndUser_Assignment"),
 			IsEnabled:  nullable.Value(model.ActivationRules[0].RequireConditionalAccessContext != ""),
@@ -813,7 +912,11 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		updatedRules = append(updatedRules, rule)
 	}
 
-	if metadata.ResourceData.HasChanges("activation_rules.0.require_multifactor_authentication", "activation_rules.0.require_justification", "activation_rules.0.require_ticket_info") {
+	if len(model.ActivationRules) > 0 && shouldApplyPolicyAttrs(d, isCreate, "",
+		"activation_rules.0.require_multifactor_authentication",
+		"activation_rules.0.require_justification",
+		"activation_rules.0.require_ticket_info",
+	) {
 		enabledRules := make([]string, 0)
 		if model.ActivationRules[0].RequireMultiFactorAuth {
 			enabledRules = append(enabledRules, "MultiFactorAuthentication")
@@ -837,7 +940,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		updatedRules = append(updatedRules, rule)
 	}
 
-	if metadata.ResourceData.HasChange("notification_rules.0.eligible_assignments.0.admin_notifications") {
+	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_assignments.0.admin_notifications") {
 		updatedRules = append(updatedRules, expandNotificationSettings(
 			"Notification_Admin_Admin_Eligibility",
 			policyRules,
@@ -846,7 +949,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		))
 	}
 
-	if metadata.ResourceData.HasChange("notification_rules.0.active_assignments.0.admin_notifications") {
+	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.active_assignments.0.admin_notifications") {
 		updatedRules = append(updatedRules, expandNotificationSettings(
 			"Notification_Admin_Admin_Assignment",
 			policyRules,
@@ -855,7 +958,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		))
 	}
 
-	if metadata.ResourceData.HasChange("notification_rules.0.eligible_activations.0.admin_notifications") {
+	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_activations.0.admin_notifications") {
 		updatedRules = append(updatedRules, expandNotificationSettings(
 			"Notification_Admin_EndUser_Assignment",
 			policyRules,
@@ -864,7 +967,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		))
 	}
 
-	if metadata.ResourceData.HasChange("notification_rules.0.eligible_assignments.0.approver_notifications") {
+	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_assignments.0.approver_notifications") {
 		updatedRules = append(updatedRules, expandNotificationSettings(
 			"Notification_Approver_Admin_Eligibility",
 			policyRules,
@@ -873,7 +976,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		))
 	}
 
-	if metadata.ResourceData.HasChange("notification_rules.0.active_assignments.0.approver_notifications") {
+	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.active_assignments.0.approver_notifications") {
 		updatedRules = append(updatedRules, expandNotificationSettings(
 			"Notification_Approver_Admin_Assignment",
 			policyRules,
@@ -882,7 +985,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		))
 	}
 
-	if metadata.ResourceData.HasChange("notification_rules.0.eligible_activations.0.approver_notifications") {
+	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_activations.0.approver_notifications") {
 		updatedRules = append(updatedRules,
 			expandNotificationSettings(
 				"Notification_Approver_EndUser_Assignment",
@@ -892,7 +995,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 			))
 	}
 
-	if metadata.ResourceData.HasChange("notification_rules.0.eligible_assignments.0.assignee_notifications") {
+	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_assignments.0.assignee_notifications") {
 		updatedRules = append(updatedRules, expandNotificationSettings(
 			"Notification_Requestor_Admin_Eligibility",
 			policyRules,
@@ -901,7 +1004,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		))
 	}
 
-	if metadata.ResourceData.HasChange("notification_rules.0.active_assignments.0.assignee_notifications") {
+	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.active_assignments.0.assignee_notifications") {
 		updatedRules = append(updatedRules, expandNotificationSettings(
 			"Notification_Requestor_Admin_Assignment",
 			policyRules,
@@ -910,7 +1013,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		))
 	}
 
-	if metadata.ResourceData.HasChange("notification_rules.0.eligible_activations.0.assignee_notifications") {
+	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_activations.0.assignee_notifications") {
 		updatedRules = append(updatedRules, expandNotificationSettings(
 			"Notification_Requestor_EndUser_Assignment",
 			policyRules,

@@ -5,6 +5,10 @@ package identitygovernance
 
 import (
 	"fmt"
+	"math"
+	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/go-azure-helpers/lang/pointer"
@@ -246,14 +250,100 @@ func isRemovalScheduleRequestAction(action *stable.ScheduleRequestActions) bool 
 	return false
 }
 
+func isInactiveScheduleStatus(status string) bool {
+	switch status {
+	case PrivilegedAccessGroupScheduleRequestStatusCanceled,
+		PrivilegedAccessGroupScheduleRequestStatusDenied,
+		PrivilegedAccessGroupScheduleRequestStatusFailed,
+		PrivilegedAccessGroupScheduleRequestStatusRevoked:
+		return true
+	}
+	return false
+}
+
+var iso8601DurationRe = regexp.MustCompile(`^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$`)
+
+// parseISO8601Duration parses standard ISO8601 duration strings used by PIM
+// (e.g. "P30D", "P45D", "PT8H", "P1DT2H30M") into a Go time.Duration.
+func parseISO8601Duration(s string) (time.Duration, bool) {
+	if s == "" || s == "P" || s == "PT" {
+		return 0, false
+	}
+	m := iso8601DurationRe.FindStringSubmatch(s)
+	if m == nil {
+		return 0, false
+	}
+	parsePart := func(idx int) int64 {
+		if m[idx] == "" {
+			return 0
+		}
+		v, _ := strconv.ParseInt(m[idx], 10, 64)
+		return v
+	}
+	years := parsePart(1)
+	months := parsePart(2)
+	weeks := parsePart(3)
+	days := parsePart(4)
+	hours := parsePart(5)
+	minutes := parsePart(6)
+	seconds := parsePart(7)
+
+	// Calendar years/months vary slightly in length; reject approximate comparison
+	// when months or years are specified by falling back cleanly only for exact units.
+	if years > 0 || months > 0 {
+		totalDays := years*365 + months*30 + weeks*7 + days
+		return time.Duration(totalDays)*24*time.Hour + time.Duration(hours)*time.Hour + time.Duration(minutes)*time.Minute + time.Duration(seconds)*time.Second, true
+	}
+
+	totalDays := weeks*7 + days
+	return time.Duration(totalDays)*24*time.Hour + time.Duration(hours)*time.Hour + time.Duration(minutes)*time.Minute + time.Duration(seconds)*time.Second, true
+}
+
+func durationMatchesScheduleSpan(durationStr string, startStr, endStr string) bool {
+	wantDur, ok := parseISO8601Duration(durationStr)
+	if !ok || wantDur <= 0 {
+		return endStr != ""
+	}
+	endTime, okEnd := parseGraphTimestamp(endStr)
+	if !okEnd {
+		return false
+	}
+	startTime, okStart := parseGraphTimestamp(startStr)
+	if !okStart {
+		startTime = time.Now().UTC()
+	}
+	actualSpan := endTime.Sub(startTime)
+	diff := time.Duration(math.Abs(float64(actualSpan - wantDur)))
+	// Allow 15 minutes tolerance for Graph activation/clock normalization (and 3 days for P*M/P*Y calendar variance).
+	tolerance := 15 * time.Minute
+	if strings.Contains(durationStr, "Y") || (strings.Contains(durationStr, "M") && !strings.Contains(strings.Split(durationStr, "T")[0], "D") && strings.Index(durationStr, "M") < strings.Index(durationStr+"T", "T")) {
+		tolerance = 72 * time.Hour
+	}
+	return diff <= tolerance
+}
+
 // scheduleMatchesModel confirms that the retrieved schedule reflects the intended
-// principal, group, access relationship, and expiration pattern rather than merely existing.
-func scheduleMatchesModel(scheduleInfo *stable.RequestSchedule, groupId, principalId, accessId string, model PrivilegedAccessGroupScheduleModel, expirationConfigured bool) bool {
-	if groupId != model.GroupId || principalId != model.PrincipalId || accessId != model.AssignmentType {
+// principal, group, access relationship, status, start date, and expiration pattern
+// rather than merely existing or returning a stale pre-update version.
+func scheduleMatchesModel(scheduleInfo *stable.RequestSchedule, groupId, principalId, accessId, status string, model PrivilegedAccessGroupScheduleModel, expirationConfigured, startDateCheck bool) bool {
+	if !strings.EqualFold(groupId, model.GroupId) || !strings.EqualFold(principalId, model.PrincipalId) || accessId != model.AssignmentType {
+		return false
+	}
+	if isInactiveScheduleStatus(status) {
 		return false
 	}
 	if scheduleInfo == nil || scheduleInfo.Expiration == nil || scheduleInfo.Expiration.Type == nil {
 		return false
+	}
+
+	if startDateCheck && model.StartDate != "" {
+		wantStart, okWant := parseGraphTimestamp(model.StartDate)
+		gotStart, okGot := parseGraphTimestamp(scheduleInfo.StartDateTime.GetOrZero())
+		if okWant && wantStart.After(time.Now().Add(5*time.Minute)) {
+			if !okGot || math.Abs(gotStart.Sub(wantStart).Minutes()) > 5 {
+				return false
+			}
+		}
 	}
 
 	exp := scheduleInfo.Expiration
@@ -265,11 +355,13 @@ func scheduleMatchesModel(scheduleInfo *stable.RequestSchedule, groupId, princip
 		return rfc3339TimesEqual(exp.EndDateTime.GetOrZero(), model.ExpirationDate)
 
 	case model.Duration != "":
-		// Graph may either preserve afterDuration or resolve it to afterDateTime.
 		if *exp.Type == stable.ExpirationPatternType_AfterDuration {
 			return exp.Duration.GetOrZero() == model.Duration
 		}
-		return *exp.Type == stable.ExpirationPatternType_AfterDateTime && exp.EndDateTime.GetOrZero() != ""
+		if *exp.Type == stable.ExpirationPatternType_AfterDateTime {
+			return durationMatchesScheduleSpan(model.Duration, scheduleInfo.StartDateTime.GetOrZero(), exp.EndDateTime.GetOrZero())
+		}
+		return false
 
 	case model.PermanentAssignment:
 		return *exp.Type == stable.ExpirationPatternType_NoExpiration

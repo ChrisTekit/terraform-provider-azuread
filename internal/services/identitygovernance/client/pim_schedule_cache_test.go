@@ -54,39 +54,39 @@ func TestPrincipalScheduleCache_GenerationPreventsStaleRepopulation(t *testing.T
 	releaseFetch := make(chan struct{})
 
 	done := make(chan struct{})
+	var gotVal string
 	go func() {
 		defer close(done)
-		val, found, err := cache.Get(context.Background(), "p1", "s1", func(ctx context.Context) (map[string]string, error) {
-			calls.Add(1)
-			close(fetchStarted)
-			<-releaseFetch
-			return map[string]string{"s1": "v1"}, nil
+		val, found, err := cache.Get(context.Background(), "P1", "S1", func(ctx context.Context) (map[string]string, error) {
+			n := calls.Add(1)
+			if n == 1 {
+				close(fetchStarted)
+				<-releaseFetch
+				return map[string]string{"s1": "v1"}, nil
+			}
+			return map[string]string{"s1": "v2"}, nil
 		})
-		if err != nil || !found || val != "v1" {
+		if err != nil || !found {
 			t.Errorf("unexpected result: val=%q found=%v err=%v", val, found, err)
 		}
+		gotVal = val
 	}()
 
 	<-fetchStarted
-	// Invalidate while the initial fetch is in-flight: must prevent stale v1 from being cached.
+	// Invalidate while the initial fetch is in-flight: must prevent stale v1 from being cached OR returned.
 	cache.Invalidate("p1")
 	close(releaseFetch)
 	<-done
 
-	// Next Get MUST re-fetch (v2) because the in-flight v1 was invalidated before completion.
-	val, found, err := cache.Get(context.Background(), "p1", "s1", func(ctx context.Context) (map[string]string, error) {
-		calls.Add(1)
-		return map[string]string{"s1": "v2"}, nil
-	})
-	if err != nil || !found || val != "v2" {
-		t.Fatalf("expected v2 after generation invalidation; got val=%q found=%v err=%v", val, found, err)
+	if gotVal != "v2" {
+		t.Fatalf("expected in-flight caller to re-fetch fresh v2 after invalidation, got %q", gotVal)
 	}
 	if got := calls.Load(); got != 2 {
-		t.Fatalf("expected 2 total fetches, got %d", got)
+		t.Fatalf("expected 2 total fetches (stale v1 discarded + fresh v2), got %d", got)
 	}
 
-	// Subsequent Get within TTL hits cache without calling fetch.
-	val, found, err = cache.Get(context.Background(), "p1", "s1", func(ctx context.Context) (map[string]string, error) {
+	// Subsequent Get within TTL (even with uppercase UUID) hits cache without calling fetch.
+	val, found, err := cache.Get(context.Background(), "P1", "S1", func(ctx context.Context) (map[string]string, error) {
 		calls.Add(1)
 		return map[string]string{"s1": "v3"}, nil
 	})
@@ -95,6 +95,89 @@ func TestPrincipalScheduleCache_GenerationPreventsStaleRepopulation(t *testing.T
 	}
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("expected cache hit (still 2 fetches), got %d", got)
+	}
+}
+
+// Regression test for M2: cancelling the leader caller must not abort a coalesced waiter.
+func TestPrincipalScheduleCache_LeaderCancellationDoesNotFailWaiter(t *testing.T) {
+	cache := NewPrincipalScheduleCache[string](30 * time.Second)
+	fetchStarted := make(chan struct{})
+	releaseFetch := make(chan struct{})
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, _, err := cache.Get(leaderCtx, "p1", "s1", func(ctx context.Context) (map[string]string, error) {
+			close(fetchStarted)
+			select {
+			case <-releaseFetch:
+				return map[string]string{"s1": "ok"}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+		leaderDone <- err
+	}()
+
+	<-fetchStarted
+
+	waiterDone := make(chan string, 1)
+	waiterErr := make(chan error, 1)
+	go func() {
+		val, _, err := cache.Get(context.Background(), "p1", "s1", func(ctx context.Context) (map[string]string, error) {
+			return map[string]string{"s1": "unexpected-second-fetch"}, nil
+		})
+		waiterDone <- val
+		waiterErr <- err
+	}()
+
+	// Wait until waiter joins the in-flight request.
+	for {
+		cache.mu.Lock()
+		w := 0
+		if e := cache.entries["p1"]; e != nil && e.inFlight != nil {
+			w = e.inFlight.waiters
+		}
+		cache.mu.Unlock()
+		if w == 2 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	cancelLeader()
+	if err := <-leaderDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected leader context.Canceled, got %v", err)
+	}
+
+	close(releaseFetch)
+	if err := <-waiterErr; err != nil {
+		t.Fatalf("waiter failed after leader cancellation: %v", err)
+	}
+	if got := <-waiterDone; got != "ok" {
+		t.Fatalf("expected waiter to get ok, got %q", got)
+	}
+}
+
+// Regression test for L1: expired inactive entries are evicted.
+func TestPrincipalScheduleCache_EvictsExpiredEntries(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	cache := NewPrincipalScheduleCache[string](10 * time.Second)
+	cache.now = func() time.Time { return now }
+
+	_, _, _ = cache.Get(context.Background(), "p1", "s1", func(ctx context.Context) (map[string]string, error) {
+		return map[string]string{"s1": "v1"}, nil
+	})
+	if cache.EntryCount() != 1 {
+		t.Fatalf("expected 1 entry, got %d", cache.EntryCount())
+	}
+
+	now = now.Add(15 * time.Second)
+	_, _, _ = cache.Get(context.Background(), "p2", "s2", func(ctx context.Context) (map[string]string, error) {
+		return map[string]string{"s2": "v2"}, nil
+	})
+	if cache.EntryCount() != 1 {
+		t.Fatalf("expected expired p1 evicted leaving only p2 (1 entry), got %d", cache.EntryCount())
 	}
 }
 

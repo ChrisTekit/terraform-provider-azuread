@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/go-azure-helpers/lang/pointer"
@@ -64,7 +65,7 @@ func fetchExpandedGroupPolicy(ctx context.Context, metadata sdk.ResourceMetaData
 	}
 
 	assignment := (*assignments)[0]
-	if assignment.ScopeId != scopeId || assignment.RoleDefinitionId.GetOrZero() != roleDefinitionId {
+	if !strings.EqualFold(assignment.ScopeId, scopeId) || assignment.RoleDefinitionId.GetOrZero() != roleDefinitionId {
 		return nil, false, fmt.Errorf("policy assignment mismatch: expected group %q role %q, got group %q role %q", scopeId, roleDefinitionId, assignment.ScopeId, assignment.RoleDefinitionId.GetOrZero())
 	}
 
@@ -99,13 +100,13 @@ func fetchExpandedGroupPolicyByPolicyID(ctx context.Context, metadata sdk.Resour
 	var matched *stable.UnifiedRoleManagementPolicyAssignment
 	for i := range *resp.Model {
 		candidate := (*resp.Model)[i]
-		if pointer.From(candidate.PolicyId) == policyId.ID() {
+		if strings.EqualFold(pointer.From(candidate.PolicyId), policyId.ID()) {
 			matched = &candidate
 			break
 		}
 		if candidate.Id != nil {
 			if parsed, parseErr := parse.ParseRoleManagementPolicyAssignmentID(*candidate.Id); parseErr == nil {
-				if parse.NewRoleManagementPolicyID(parsed.ScopeType, parsed.ScopeId, parsed.PolicyId).ID() == policyId.ID() {
+				if strings.EqualFold(parse.NewRoleManagementPolicyID(parsed.ScopeType, parsed.ScopeId, parsed.PolicyId).ID(), policyId.ID()) {
 					matched = &candidate
 					break
 				}
@@ -139,8 +140,8 @@ func finalizeExpandedGroupPolicy(ctx context.Context, metadata sdk.ResourceMetaD
 	}
 
 	policy := assignment.Policy
-	if policy == nil || policy.Rules == nil {
-		// Fall back to direct expanded policy read if the nested expansion was omitted by Graph.
+	if policy == nil || policy.Rules == nil || len(*policy.Rules) == 0 {
+		// Fall back to direct expanded policy read if the nested expansion was omitted or empty.
 		id := stable.NewPolicyRoleManagementPolicyID(parsedPolicyID.ID())
 		policyResp, err := metadata.Client.Policies.RoleManagementPolicyClient.GetRoleManagementPolicy(ctx, id, rolemanagementpolicy.GetRoleManagementPolicyOperationOptions{
 			Expand: &odata.Expand{
@@ -224,11 +225,15 @@ func policyRuleMatches(got, want stable.UnifiedRoleManagementPolicyRule) bool {
 		if !ok {
 			return false
 		}
-		if w.IsExpirationRequired.IsSet() && g.IsExpirationRequired.GetOrZero() != w.IsExpirationRequired.GetOrZero() {
-			return false
+		if w.IsExpirationRequired.IsSet() {
+			if !g.IsExpirationRequired.IsSet() || g.IsExpirationRequired.GetOrZero() != w.IsExpirationRequired.GetOrZero() {
+				return false
+			}
 		}
-		if w.MaximumDuration.IsSet() && w.MaximumDuration.GetOrZero() != "" && g.MaximumDuration.GetOrZero() != w.MaximumDuration.GetOrZero() {
-			return false
+		if w.MaximumDuration.IsSet() && w.MaximumDuration.GetOrZero() != "" {
+			if !g.MaximumDuration.IsSet() || g.MaximumDuration.GetOrZero() != w.MaximumDuration.GetOrZero() {
+				return false
+			}
 		}
 		return true
 
@@ -250,13 +255,13 @@ func policyRuleMatches(got, want stable.UnifiedRoleManagementPolicyRule) bool {
 		if g.Setting == nil {
 			return false
 		}
-		if w.Setting.IsApprovalRequired.IsSet() && g.Setting.IsApprovalRequired.GetOrZero() != w.Setting.IsApprovalRequired.GetOrZero() {
-			return false
+		if w.Setting.IsApprovalRequired.IsSet() {
+			if !g.Setting.IsApprovalRequired.IsSet() || g.Setting.IsApprovalRequired.GetOrZero() != w.Setting.IsApprovalRequired.GetOrZero() {
+				return false
+			}
 		}
 		if w.Setting.ApprovalStages != nil {
-			wantApprovers := flattenSubjectSetKeys(w.Setting.ApprovalStages)
-			gotApprovers := flattenSubjectSetKeys(g.Setting.ApprovalStages)
-			if !stringSlicesEqualUnordered(gotApprovers, wantApprovers) {
+			if !approvalStagesEqual(g.Setting.ApprovalStages, w.Setting.ApprovalStages) {
 				return false
 			}
 		}
@@ -267,8 +272,10 @@ func policyRuleMatches(got, want stable.UnifiedRoleManagementPolicyRule) bool {
 		if !ok {
 			return false
 		}
-		if w.IsEnabled.IsSet() && g.IsEnabled.GetOrZero() != w.IsEnabled.GetOrZero() {
-			return false
+		if w.IsEnabled.IsSet() {
+			if !g.IsEnabled.IsSet() || g.IsEnabled.GetOrZero() != w.IsEnabled.GetOrZero() {
+				return false
+			}
 		}
 		if g.ClaimValue.GetOrZero() != w.ClaimValue.GetOrZero() {
 			return false
@@ -280,11 +287,25 @@ func policyRuleMatches(got, want stable.UnifiedRoleManagementPolicyRule) bool {
 		if !ok {
 			return false
 		}
-		if w.IsDefaultRecipientsEnabled.IsSet() && g.IsDefaultRecipientsEnabled.GetOrZero() != w.IsDefaultRecipientsEnabled.GetOrZero() {
-			return false
+		if w.IsDefaultRecipientsEnabled.IsSet() {
+			if !g.IsDefaultRecipientsEnabled.IsSet() || g.IsDefaultRecipientsEnabled.GetOrZero() != w.IsDefaultRecipientsEnabled.GetOrZero() {
+				return false
+			}
 		}
-		if w.NotificationLevel.IsSet() && g.NotificationLevel.GetOrZero() != w.NotificationLevel.GetOrZero() {
-			return false
+		if w.NotificationLevel.IsSet() {
+			if !g.NotificationLevel.IsSet() || g.NotificationLevel.GetOrZero() != w.NotificationLevel.GetOrZero() {
+				return false
+			}
+		}
+		if w.NotificationType.IsSet() && w.NotificationType.GetOrZero() != "" {
+			if g.NotificationType.IsSet() && g.NotificationType.GetOrZero() != w.NotificationType.GetOrZero() {
+				return false
+			}
+		}
+		if w.RecipientType.IsSet() && w.RecipientType.GetOrZero() != "" {
+			if g.RecipientType.IsSet() && g.RecipientType.GetOrZero() != w.RecipientType.GetOrZero() {
+				return false
+			}
 		}
 		if !stringSlicesEqualUnordered(pointer.From(g.NotificationRecipients), pointer.From(w.NotificationRecipients)) {
 			return false
@@ -292,28 +313,43 @@ func policyRuleMatches(got, want stable.UnifiedRoleManagementPolicyRule) bool {
 		return true
 	}
 
+	// Fail closed on unrecognized rule types so verification never accepts unverified rules.
+	return false
+}
+
+func approvalStagesEqual(got, want *[]stable.UnifiedApprovalStage) bool {
+	if want == nil {
+		return true
+	}
+	if got == nil || len(*got) != len(*want) {
+		return false
+	}
+	for i := range *want {
+		gotKeys, okGot := subjectSetKeys((*got)[i].PrimaryApprovers)
+		wantKeys, okWant := subjectSetKeys((*want)[i].PrimaryApprovers)
+		if !okGot || !okWant || !stringSlicesEqualUnordered(gotKeys, wantKeys) {
+			return false
+		}
+	}
 	return true
 }
 
-func flattenSubjectSetKeys(stages *[]stable.UnifiedApprovalStage) []string {
-	if stages == nil || len(*stages) == 0 {
-		return nil
+func subjectSetKeys(approvers *[]stable.SubjectSet) ([]string, bool) {
+	if approvers == nil {
+		return nil, true
 	}
-	var out []string
-	for _, stage := range *stages {
-		if stage.PrimaryApprovers == nil {
-			continue
-		}
-		for _, approver := range *stage.PrimaryApprovers {
-			switch a := approver.(type) {
-			case stable.SingleUser:
-				out = append(out, "singleUser:"+a.UserId.GetOrZero())
-			case stable.GroupMembers:
-				out = append(out, "groupMembers:"+a.GroupId.GetOrZero())
-			}
+	out := make([]string, 0, len(*approvers))
+	for _, approver := range *approvers {
+		switch a := approver.(type) {
+		case stable.SingleUser:
+			out = append(out, "singleUser:"+strings.ToLower(a.UserId.GetOrZero()))
+		case stable.GroupMembers:
+			out = append(out, "groupMembers:"+strings.ToLower(a.GroupId.GetOrZero()))
+		default:
+			return nil, false
 		}
 	}
-	return out
+	return out, true
 }
 
 func stringSlicesEqualUnordered(a, b []string) bool {

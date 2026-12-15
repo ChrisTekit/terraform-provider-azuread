@@ -6,6 +6,7 @@ package common
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/oauth2"
 )
 
 func TestThrottlingTransport_ExceedsNineShort429RetriesAndRewindsBody(t *testing.T) {
@@ -239,5 +242,194 @@ func TestParseRetryAfter(t *testing.T) {
 	}
 	if d := parseRetryAfter("invalid", now); d != 0 {
 		t.Fatalf("expected 0 for invalid, got %v", d)
+	}
+}
+
+type rotatingMockAuthorizer struct {
+	calls atomic.Int32
+}
+
+func (a *rotatingMockAuthorizer) Token(_ context.Context, _ *http.Request) (*oauth2.Token, error) {
+	n := a.calls.Add(1)
+	return &oauth2.Token{
+		AccessToken: fmt.Sprintf("tok-%d", n),
+		TokenType:   "Bearer",
+	}, nil
+}
+
+func (a *rotatingMockAuthorizer) AuxiliaryTokens(_ context.Context, _ *http.Request) ([]*oauth2.Token, error) {
+	return nil, nil
+}
+
+// Regression test for H5: cancelling waiter 1 right as capacity is freed must never strand waiter 2.
+func TestThrottlingTransport_TwoWaitersCancelFirstNeverStrandsSecond(t *testing.T) {
+	holderStarted := make(chan struct{})
+	releaseHolder := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1.0/policies/roleManagementPolicyAssignments/holder" {
+			close(holderStarted)
+			<-releaseHolder
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	tr := NewThrottlingTransport(srv.Client().Transport, ThrottlingTransportOptions{
+		MaxConcurrency: 1,
+		MinConcurrency: 1,
+		MaxJitter:      0,
+	})
+
+	// Verify L2: custom transport intentionally hides CloseIdleConnections from retryablehttp.
+	if _, ok := interface{}(tr).(interface{ CloseIdleConnections() }); ok {
+		t.Fatalf("ThrottlingTransport must not expose CloseIdleConnections to per-request retryablehttp clients")
+	}
+
+	holderDone := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/v1.0/policies/roleManagementPolicyAssignments/holder", nil)
+		resp, err := tr.RoundTrip(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		holderDone <- err
+	}()
+	<-holderStarted
+
+	// Queue waiter 1 and waiter 2 deterministically.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	w1Done := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(ctx1, http.MethodGet, srv.URL+"/v1.0/policies/roleManagementPolicyAssignments/w1", nil)
+		resp, err := tr.RoundTrip(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		w1Done <- err
+	}()
+
+	// Wait until waiter 1 is queued.
+	b := tr.bucket("pim_role_policies")
+	for {
+		b.mu.Lock()
+		n := len(b.waiters)
+		b.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	w2Done := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(ctx2, http.MethodGet, srv.URL+"/v1.0/policies/roleManagementPolicyAssignments/w2", nil)
+		resp, err := tr.RoundTrip(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		w2Done <- err
+	}()
+
+	for {
+		b.mu.Lock()
+		n := len(b.waiters)
+		b.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Cancel waiter 1 and release holder simultaneously; waiter 2 MUST complete cleanly.
+	cancel1()
+	close(releaseHolder)
+
+	if err := <-holderDone; err != nil {
+		t.Fatalf("holder failed: %v", err)
+	}
+	<-w1Done // either Canceled or OK depending on race, both valid
+	if err := <-w2Done; err != nil {
+		t.Fatalf("waiter 2 was stranded after waiter 1 cancellation: %v", err)
+	}
+}
+
+// Regression test for M1 + M6: 500s do not advance AIMD recovery, and 429 retries refresh Authorization.
+func TestThrottlingTransport_ReauthorizesOn429AndDoesNotRecoverOn500(t *testing.T) {
+	var seenAuth []string
+	var mu sync.Mutex
+	var calls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenAuth = append(seenAuth, r.Header.Get("Authorization"))
+		mu.Unlock()
+
+		n := calls.Add(1)
+		switch {
+		case n == 1:
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+		case n == 2:
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Unix(1_700_000_000, 0)
+	var nowMu sync.Mutex
+	authMock := &rotatingMockAuthorizer{}
+
+	tr := NewThrottlingTransport(srv.Client().Transport, ThrottlingTransportOptions{
+		MaxConcurrency: 4,
+		MinConcurrency: 1,
+		MaxJitter:      0,
+		Authorizer:     authMock,
+		Now: func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		},
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			nowMu.Lock()
+			now = now.Add(d)
+			nowMu.Unlock()
+			return ctx.Err()
+		},
+	})
+
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules/a", nil)
+	req.Header.Set("Authorization", "Bearer initial-tok")
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("429 retry failed: %v", err)
+	}
+	resp.Body.Close()
+
+	mu.Lock()
+	if len(seenAuth) != 2 || seenAuth[0] != "Bearer initial-tok" || seenAuth[1] != "Bearer tok-1" {
+		t.Fatalf("expected Authorization header refresh on retry, saw %v", seenAuth)
+	}
+	mu.Unlock()
+
+	if tr.BucketLimit("pim_group_schedules") != 2 {
+		t.Fatalf("expected limit halved to 2 after 429, got %d", tr.BucketLimit("pim_group_schedules"))
+	}
+
+	// Send 10 HTTP 500s: must NOT recover AIMD concurrency limit.
+	for i := 0; i < 10; i++ {
+		r500, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules/err", nil)
+		resp500, err := tr.RoundTrip(r500)
+		if err != nil {
+			t.Fatalf("500 call failed: %v", err)
+		}
+		resp500.Body.Close()
+	}
+	if tr.BucketLimit("pim_group_schedules") != 2 {
+		t.Fatalf("HTTP 500 must not advance AIMD recovery; got limit %d", tr.BucketLimit("pim_group_schedules"))
 	}
 }

@@ -17,6 +17,7 @@ import (
 
 	"github.com/hashicorp/go-azure-sdk/sdk/environments"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 	"github.com/hashicorp/terraform-provider-azuread/internal/clients"
 	"github.com/hashicorp/terraform-provider-azuread/internal/common"
 	"github.com/hashicorp/terraform-provider-azuread/internal/sdk"
@@ -370,5 +371,165 @@ func TestGroupRoleManagementPolicy_CreateUsesThreeCallsAndVerifiesDelayedConsist
 	}
 	if got := d.Get("activation_rules.0.maximum_duration").(string); got != "PT4H" {
 		t.Fatalf("expected maximum_duration=PT4H, got %q", got)
+	}
+}
+
+// Regression test for H2 + H3 + M4:
+// - Explicit `false` booleans (`expiration_required = false`, `require_justification = false`)
+//   and `require_ticket_info = true` on Create MUST send a PATCH when Graph defaults differ.
+// - Empty `approvalStages: []` MUST NOT panic.
+// - Empty `rules: []` in expanded assignment MUST trigger fallback to GetRoleManagementPolicy.
+func TestGroupRoleManagementPolicy_ExplicitFalseBooleansEmptyApprovalStagesAndFallback(t *testing.T) {
+	groupID := "11111111-1111-1111-1111-111111111111"
+	policyGUID := "22222222-2222-2222-2222-222222222222"
+	fullID := fmt.Sprintf("Group_%s_%s", groupID, policyGUID)
+
+	var mu sync.Mutex
+	expRequired := true
+	enabledAdmin := []string{"Justification"}
+	var patchCalls, fallbackPolicyGetCalls atomic.Int32
+
+	buildRules := func() []map[string]interface{} {
+		mu.Lock()
+		defer mu.Unlock()
+		return []map[string]interface{}{
+			{
+				"@odata.type": "#microsoft.graph.unifiedRoleManagementPolicyApprovalRule",
+				"id":          "Approval_EndUser_Assignment",
+				"setting": map[string]interface{}{
+					"isApprovalRequired": false,
+					"approvalStages":     []map[string]interface{}{}, // H3: empty slice when approval disabled
+				},
+			},
+			{
+				"@odata.type":  "#microsoft.graph.unifiedRoleManagementPolicyEnablementRule",
+				"id":           "Enablement_Admin_Assignment",
+				"enabledRules": append([]string(nil), enabledAdmin...),
+			},
+			{
+				"@odata.type":          "#microsoft.graph.unifiedRoleManagementPolicyExpirationRule",
+				"id":                   "Expiration_Admin_Assignment",
+				"isExpirationRequired": expRequired,
+				"maximumDuration":      "P180D",
+			},
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/policies/roleManagementPolicyAssignments":
+			// First call simulates incomplete expansion (rules: []) to verify M4 fallback.
+			rules := buildRules()
+			if fallbackPolicyGetCalls.Load() == 0 {
+				rules = []map[string]interface{}{}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"value": []map[string]interface{}{
+					{
+						"id":               fmt.Sprintf("Group_%s_%s_member", groupID, policyGUID),
+						"policyId":         fullID,
+						"roleDefinitionId": "member",
+						"scopeId":          groupID,
+						"scopeType":        "Group",
+						"policy": map[string]interface{}{
+							"id":        fullID,
+							"scopeId":   groupID,
+							"scopeType": "Group",
+							"rules":     rules,
+						},
+					},
+				},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/policies/roleManagementPolicies/"+fullID:
+			fallbackPolicyGetCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":        fullID,
+				"scopeId":   groupID,
+				"scopeType": "Group",
+				"rules":     buildRules(),
+			})
+
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1.0/policies/roleManagementPolicies/"+fullID:
+			patchCalls.Add(1)
+			var payload struct {
+				Rules []map[string]interface{} `json:"rules"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			mu.Lock()
+			for _, rule := range payload.Rules {
+				switch rule["id"] {
+				case "Expiration_Admin_Assignment":
+					if v, ok := rule["isExpirationRequired"].(bool); ok {
+						expRequired = v
+					}
+				case "Enablement_Admin_Assignment":
+					if raw, ok := rule["enabledRules"].([]interface{}); ok {
+						next := make([]string, 0, len(raw))
+						for _, s := range raw {
+							if str, ok := s.(string); ok {
+								next = append(next, str)
+							}
+						}
+						enabledAdmin = next
+					}
+				}
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	wrapper := sdk.NewResourceWrapper(GroupRoleManagementPolicyResource{})
+	res, err := wrapper.Resource()
+	if err != nil {
+		t.Fatalf("wrapping resource: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	meta := buildMockPoliciesClient(t, srv, nil)
+
+	cfg := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"group_id": groupID,
+		"role_id":  "member",
+		"active_assignment_rules": []interface{}{
+			map[string]interface{}{
+				"expiration_required":   false,
+				"require_justification": false,
+				"require_ticket_info":   true,
+			},
+		},
+	})
+
+	diff, err := res.Diff(ctx, nil, cfg, meta)
+	if err != nil {
+		t.Fatalf("Diff failed: %v", err)
+	}
+	state, diags := res.Apply(ctx, nil, diff, meta)
+	if diags.HasError() {
+		t.Fatalf("Apply failed: %v", diags)
+	}
+
+	if fallbackPolicyGetCalls.Load() != 1 {
+		t.Fatalf("expected 1 fallback policy GET when expanded rules were empty, got %d", fallbackPolicyGetCalls.Load())
+	}
+	if patchCalls.Load() != 1 {
+		t.Fatalf("expected 1 PATCH for explicit false booleans + require_ticket_info, got %d", patchCalls.Load())
+	}
+	if got := state.Attributes["active_assignment_rules.0.expiration_required"]; got != "false" {
+		t.Fatalf("expected expiration_required=false in state, got %q", got)
+	}
+	if got := state.Attributes["active_assignment_rules.0.require_justification"]; got != "false" {
+		t.Fatalf("expected require_justification=false in state, got %q", got)
+	}
+	if got := state.Attributes["active_assignment_rules.0.require_ticket_info"]; got != "true" {
+		t.Fatalf("expected require_ticket_info=true in state, got %q", got)
 	}
 }

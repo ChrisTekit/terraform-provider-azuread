@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hashicorp/go-azure-sdk/sdk/auth"
 )
 
 const (
@@ -31,7 +33,11 @@ type ThrottlingTransportOptions struct {
 	MaxBackoff     time.Duration
 	MaxJitter      time.Duration
 
-	// Now and Sleep are optional hooks for deterministic testing.
+	// Authorizer, when set, refreshes the Authorization header on retried 429
+	// attempts so long cooldown waits do not reuse an expired bearer token.
+	Authorizer auth.Authorizer
+
+	// Now, Sleep, and Jitter are optional hooks for deterministic testing.
 	Now    func() time.Time
 	Sleep  func(ctx context.Context, d time.Duration) error
 	Jitter func(max time.Duration) time.Duration
@@ -40,10 +46,9 @@ type ThrottlingTransportOptions struct {
 // ThrottlingTransport coordinates HTTP 429 cooldowns, jitter, and adaptive AIMD
 // concurrency across all Microsoft Graph clients sharing a provider instance.
 //
-// It wraps a pooled http.RoundTripper (e.g. client.NewDefaultTransport) and
-// sits beneath go-retryablehttp so every HTTP attempt is observed and paced.
-// Handling rewindable 429s directly within the request context deadline also
-// avoids go-azure-sdk's RetryMax cap aborting early on short Retry-After values.
+// It intentionally does NOT implement CloseIdleConnections so per-request
+// retryablehttp clients cannot tear down idle HTTP/2 connections shared by
+// other clients.
 type ThrottlingTransport struct {
 	base http.RoundTripper
 	opts ThrottlingTransportOptions
@@ -105,13 +110,6 @@ func DefaultThrottlingTransportOptions() ThrottlingTransportOptions {
 		InitialBackoff: defaultInitialBackoff,
 		MaxBackoff:     defaultMaxBackoff,
 		MaxJitter:      defaultMaxJitter,
-	}
-}
-
-// CloseIdleConnections forwards idle connection cleanup to the underlying transport if supported.
-func (t *ThrottlingTransport) CloseIdleConnections() {
-	if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
-		c.CloseIdleConnections()
 	}
 }
 
@@ -180,24 +178,34 @@ func (t *ThrottlingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		}
 
 		attemptReq := req.Clone(ctx)
-		if attempt > 0 && req.GetBody != nil {
-			body, bodyErr := req.GetBody()
-			if bodyErr != nil {
-				b.release()
-				return nil, bodyErr
+		if attempt > 0 {
+			if req.GetBody != nil {
+				body, bodyErr := req.GetBody()
+				if bodyErr != nil {
+					b.release()
+					return nil, bodyErr
+				}
+				attemptReq.Body = body
 			}
-			attemptReq.Body = body
+			if t.opts.Authorizer != nil {
+				if authErr := auth.SetAuthHeader(ctx, attemptReq, t.opts.Authorizer); authErr != nil {
+					b.release()
+					return nil, authErr
+				}
+			}
 		}
 
 		resp, err := t.base.RoundTrip(attemptReq)
-		b.release()
 		if err != nil {
+			b.release()
 			return resp, err
 		}
 
+		// Publish throttling/recovery state BEFORE releasing the concurrency slot
+		// so queued waiters immediately observe updated cooldowns and limits.
 		if resp.StatusCode == http.StatusTooManyRequests {
 			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), t.opts.Now())
-			b.onThrottled(epoch, t.opts.Now(), retryAfter, t.opts.InitialBackoff, t.opts.MaxBackoff)
+			b.onThrottledAndRelease(epoch, t.opts.Now(), retryAfter, t.opts.InitialBackoff, t.opts.MaxBackoff)
 
 			if !rewindable {
 				return resp, nil
@@ -208,15 +216,22 @@ func (t *ThrottlingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		}
 
 		if resp.StatusCode == http.StatusServiceUnavailable {
-			if retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), t.opts.Now()); retryAfter > 0 {
-				b.extendCooldown(t.opts.Now().Add(retryAfter))
-			}
+			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), t.opts.Now())
+			b.onUnavailableAndRelease(t.opts.Now(), retryAfter)
 			return resp, nil
 		}
 
-		b.onSuccess(epoch)
+		if isAIMDSuccessStatus(resp.StatusCode) {
+			b.onSuccessAndRelease(epoch)
+		} else {
+			b.release()
+		}
 		return resp, nil
 	}
+}
+
+func isAIMDSuccessStatus(statusCode int) bool {
+	return (statusCode >= 200 && statusCode < 400) || statusCode == http.StatusNotFound
 }
 
 func (t *ThrottlingTransport) waitForCooldown(ctx context.Context, b *throttleBucket) error {
@@ -239,7 +254,7 @@ type throttleBucket struct {
 	minConcurrency     int
 	maxConcurrency     int
 	inFlight           int
-	waiters            []chan struct{}
+	waiters            []chan uint64
 	cooldownUntil      time.Time
 	cooldownEpoch      uint64
 	consecutive429     int
@@ -255,49 +270,43 @@ func (b *throttleBucket) remainingCooldown(now time.Time) time.Duration {
 	return 0
 }
 
-func (b *throttleBucket) extendCooldown(until time.Time) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if until.After(b.cooldownUntil) {
-		b.cooldownUntil = until
-	}
-}
-
+// acquire reserves one concurrency slot, transferring ownership atomically on
+// wake so a cancelled waiter can never strand another queued waiter.
 func (b *throttleBucket) acquire(ctx context.Context) (uint64, error) {
-	for {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	b.mu.Lock()
+	if b.inFlight < b.limit {
+		b.inFlight++
+		epoch := b.cooldownEpoch
+		b.mu.Unlock()
+		return epoch, nil
+	}
+	ch := make(chan uint64, 1)
+	b.waiters = append(b.waiters, ch)
+	b.mu.Unlock()
+
+	select {
+	case epoch := <-ch:
+		// Ownership of the slot (inFlight++) was already transferred to us.
 		if err := ctx.Err(); err != nil {
+			b.release()
 			return 0, err
 		}
-
-		b.mu.Lock()
-		if b.inFlight < b.limit {
-			b.inFlight++
-			epoch := b.cooldownEpoch
-			b.mu.Unlock()
-			return epoch, nil
+		return epoch, nil
+	case <-ctx.Done():
+		if !b.removeWaiter(ch) {
+			// Our waiter was already popped and granted a slot; drain & release it.
+			<-ch
+			b.release()
 		}
-		ch := make(chan struct{}, 1)
-		b.waiters = append(b.waiters, ch)
-		b.mu.Unlock()
-
-		select {
-		case <-ch:
-			if err := ctx.Err(); err != nil {
-				b.wakeWaiters()
-				return 0, err
-			}
-			// Re-check capacity in case limit dropped while we waited.
-		case <-ctx.Done():
-			if !b.removeWaiter(ch) {
-				// Channel was already popped and signaled; forward wakeup to remaining waiters.
-				b.wakeWaiters()
-			}
-			return 0, ctx.Err()
-		}
+		return 0, ctx.Err()
 	}
 }
 
-func (b *throttleBucket) removeWaiter(target chan struct{}) bool {
+func (b *throttleBucket) removeWaiter(target chan uint64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for i, ch := range b.waiters {
@@ -309,12 +318,6 @@ func (b *throttleBucket) removeWaiter(target chan struct{}) bool {
 	return false
 }
 
-func (b *throttleBucket) wakeWaiters() {
-	b.mu.Lock()
-	b.wakeWaitersLocked()
-	b.mu.Unlock()
-}
-
 func (b *throttleBucket) release() {
 	b.mu.Lock()
 	b.inFlight--
@@ -322,20 +325,18 @@ func (b *throttleBucket) release() {
 	b.mu.Unlock()
 }
 
+// wakeWaitersLocked atomically reserves capacity (inFlight++) for each woken
+// waiter before sending on its channel.
 func (b *throttleBucket) wakeWaitersLocked() {
-	woken := 0
-	for b.inFlight+woken < b.limit && len(b.waiters) > 0 {
+	for b.inFlight < b.limit && len(b.waiters) > 0 {
 		ch := b.waiters[0]
 		b.waiters = b.waiters[1:]
-		select {
-		case ch <- struct{}{}:
-			woken++
-		default:
-		}
+		b.inFlight++
+		ch <- b.cooldownEpoch
 	}
 }
 
-func (b *throttleBucket) onThrottled(attemptEpoch uint64, now time.Time, retryAfter, initialBackoff, maxBackoff time.Duration) {
+func (b *throttleBucket) onThrottledAndRelease(attemptEpoch uint64, now time.Time, retryAfter, initialBackoff, maxBackoff time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -372,28 +373,46 @@ func (b *throttleBucket) onThrottled(attemptEpoch uint64, now time.Time, retryAf
 	if until.After(b.cooldownUntil) {
 		b.cooldownUntil = until
 	}
+
+	b.inFlight--
+	b.wakeWaitersLocked()
 }
 
-func (b *throttleBucket) onSuccess(attemptEpoch uint64) {
+func (b *throttleBucket) onUnavailableAndRelease(now time.Time, retryAfter time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if attemptEpoch < b.cooldownEpoch {
-		return
+	if retryAfter > 0 {
+		until := now.Add(retryAfter)
+		if until.After(b.cooldownUntil) {
+			b.cooldownUntil = until
+		}
 	}
 
-	b.consecutive429 = 0
-	b.consecutiveSuccess++
+	b.inFlight--
+	b.wakeWaitersLocked()
+}
 
-	threshold := b.limit * 2
-	if threshold < 2 {
-		threshold = 2
+func (b *throttleBucket) onSuccessAndRelease(attemptEpoch uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if attemptEpoch >= b.cooldownEpoch {
+		b.consecutive429 = 0
+		b.consecutiveSuccess++
+
+		threshold := b.limit * 2
+		if threshold < 2 {
+			threshold = 2
+		}
+		if b.limit < b.maxConcurrency && b.consecutiveSuccess >= threshold {
+			b.limit++
+			b.consecutiveSuccess = 0
+		}
 	}
-	if b.limit < b.maxConcurrency && b.consecutiveSuccess >= threshold {
-		b.limit++
-		b.consecutiveSuccess = 0
-		b.wakeWaitersLocked()
-	}
+
+	b.inFlight--
+	b.wakeWaitersLocked()
 }
 
 // parseRetryAfter supports both numeric delta-seconds and HTTP-date formats per RFC 9110.

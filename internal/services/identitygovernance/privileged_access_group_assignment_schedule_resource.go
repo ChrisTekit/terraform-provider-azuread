@@ -108,12 +108,11 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Create() sdk.ResourceFu
 
 			resourceId, err := parse.ParsePrivilegedAccessGroupScheduleID(request.TargetScheduleId.GetOrZero())
 			if err != nil {
-				return err
+				return fmt.Errorf("parsing targetScheduleId for request %q (status %q): %w", *request.Id, pointer.From(request.Status), err)
 			}
 
 			metadata.SetID(resourceId)
 
-			// If the request is waiting on approval, the target schedule will not exist yet.
 			if isApprovalPendingScheduleRequestStatus(pointer.From(request.Status)) {
 				metadata.SetOperationValue(assignmentScheduleHandoffKey{}, &assignmentScheduleHandoff{
 					Request: request,
@@ -122,31 +121,15 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Create() sdk.ResourceFu
 			}
 
 			expirationConfigured := isExpirationConfigured(&model, &metadata)
-			id := stable.NewIdentityGovernancePrivilegedAccessGroupAssignmentScheduleID(resourceId.ID())
-			var verifiedSchedule *stable.PrivilegedAccessGroupAssignmentSchedule
-			if err = consistency.WaitUntil(ctx, schedulePollInitialDelay, schedulePollMaxDelay, func(ctx context.Context) (*bool, error) {
-				getResp, err := scheduleClient.GetPrivilegedAccessGroupAssignmentSchedule(ctx, id, privilegedaccessgroupassignmentschedule.DefaultGetPrivilegedAccessGroupAssignmentScheduleOperationOptions())
-				if err != nil {
-					if response.WasNotFound(getResp.HttpResponse) {
-						return pointer.To(false), nil
-					}
-					return nil, fmt.Errorf("waiting for creation of %s: %+v", id, err)
-				}
-				if getResp.Model == nil {
-					return pointer.To(false), nil
-				}
-				if !scheduleMatchesModel(&getResp.Model.ScheduleInfo, getResp.Model.GroupId.GetOrZero(), getResp.Model.PrincipalId.GetOrZero(), string(getResp.Model.AccessId), model, expirationConfigured) {
-					return pointer.To(false), nil
-				}
-				verifiedSchedule = getResp.Model
-				return pointer.To(true), nil
-			}); err != nil {
-				return fmt.Errorf("retrieving %s: %+v", id, err)
+			startDateCheck := model.StartDate != ""
+			verifiedSchedule, finalReq, err := waitForAssignmentScheduleMatch(ctx, scheduleClient, client, resourceId, request, model, expirationConfigured, startDateCheck)
+			if err != nil {
+				return err
 			}
 
 			metadata.SetOperationValue(assignmentScheduleHandoffKey{}, &assignmentScheduleHandoff{
 				Schedule: verifiedSchedule,
-				Request:  request,
+				Request:  finalReq,
 			})
 
 			return nil
@@ -210,10 +193,6 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Read() sdk.ResourceFunc
 					schedule = scheduleResp.Model
 				}
 
-				// Only query assignmentScheduleRequests when:
-				//   - the schedule was not found (distinguish pending approval from revoked/expired),
-				//   - importing (populate request-only audit fields), or
-				//   - duration is configured (in case Graph resolved duration to endDateTime on schedule).
 				if schedule == nil || isImport || model.Duration != "" {
 					requests, err := listAssignmentRequestsForSchedule(ctx, requestsClient, resourceId.GroupId, resourceId.ID())
 					if err != nil {
@@ -242,6 +221,10 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Update() sdk.ResourceFu
 			client := metadata.Client.IdentityGovernance.PrivilegedAccessGroupAssignmentScheduleRequestClient
 			scheduleClient := metadata.Client.IdentityGovernance.PrivilegedAccessGroupAssignmentScheduleClient
 			cache := metadata.Client.IdentityGovernance.AssignmentScheduleCache
+
+			// Preserve prior state if Update fails before verification completes so
+			// rejected justification/ticket/schedule changes are not persisted to state.
+			metadata.ResourceData.Partial(true)
 
 			resourceId, err := parse.ParsePrivilegedAccessGroupScheduleID(metadata.ResourceData.Id())
 			if err != nil {
@@ -296,37 +279,30 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Update() sdk.ResourceFu
 
 			newResourceId, err := parse.ParsePrivilegedAccessGroupScheduleID(request.TargetScheduleId.GetOrZero())
 			if err != nil {
+				return fmt.Errorf("parsing targetScheduleId for update request %q (status %q): %w", *request.Id, pointer.From(request.Status), err)
+			}
+
+			if isApprovalPendingScheduleRequestStatus(pointer.From(request.Status)) {
+				metadata.SetID(newResourceId)
+				metadata.ResourceData.Partial(false)
+				metadata.SetOperationValue(assignmentScheduleHandoffKey{}, &assignmentScheduleHandoff{
+					Request: request,
+				})
+				return nil
+			}
+
+			expirationConfigured := isExpirationConfigured(&model, &metadata)
+			startDateCheck := metadata.ResourceData.HasChange("start_date")
+			verifiedSchedule, finalReq, err := waitForAssignmentScheduleMatch(ctx, scheduleClient, client, newResourceId, request, model, expirationConfigured, startDateCheck)
+			if err != nil {
 				return err
 			}
 
 			metadata.SetID(newResourceId)
-
-			expirationConfigured := isExpirationConfigured(&model, &metadata)
-			id := stable.NewIdentityGovernancePrivilegedAccessGroupAssignmentScheduleID(newResourceId.ID())
-			var verifiedSchedule *stable.PrivilegedAccessGroupAssignmentSchedule
-			if err = consistency.WaitUntil(ctx, schedulePollInitialDelay, schedulePollMaxDelay, func(ctx context.Context) (*bool, error) {
-				getResp, err := scheduleClient.GetPrivilegedAccessGroupAssignmentSchedule(ctx, id, privilegedaccessgroupassignmentschedule.DefaultGetPrivilegedAccessGroupAssignmentScheduleOperationOptions())
-				if err != nil {
-					if response.WasNotFound(getResp.HttpResponse) {
-						return pointer.To(false), nil
-					}
-					return nil, fmt.Errorf("waiting for update of %s: %+v", id, err)
-				}
-				if getResp.Model == nil {
-					return pointer.To(false), nil
-				}
-				if !scheduleMatchesModel(&getResp.Model.ScheduleInfo, getResp.Model.GroupId.GetOrZero(), getResp.Model.PrincipalId.GetOrZero(), string(getResp.Model.AccessId), model, expirationConfigured) {
-					return pointer.To(false), nil
-				}
-				verifiedSchedule = getResp.Model
-				return pointer.To(true), nil
-			}); err != nil {
-				return fmt.Errorf("retrieving %s: %+v", id, err)
-			}
-
+			metadata.ResourceData.Partial(false)
 			metadata.SetOperationValue(assignmentScheduleHandoffKey{}, &assignmentScheduleHandoff{
 				Schedule: verifiedSchedule,
-				Request:  request,
+				Request:  finalReq,
 			})
 
 			return nil
@@ -338,7 +314,8 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Delete() sdk.ResourceFu
 	return sdk.ResourceFunc{
 		Timeout: 5 * time.Minute,
 		Func: func(ctx context.Context, metadata sdk.ResourceMetaData) error {
-			client := metadata.Client.IdentityGovernance.PrivilegedAccessGroupAssignmentScheduleRequestClient
+			requestClient := metadata.Client.IdentityGovernance.PrivilegedAccessGroupAssignmentScheduleRequestClient
+			scheduleClient := metadata.Client.IdentityGovernance.PrivilegedAccessGroupAssignmentScheduleClient
 			cache := metadata.Client.IdentityGovernance.AssignmentScheduleCache
 
 			resourceId, err := parse.ParsePrivilegedAccessGroupScheduleID(metadata.ResourceData.Id())
@@ -354,34 +331,178 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Delete() sdk.ResourceFu
 			cache.Invalidate(model.PrincipalId)
 			defer cache.Invalidate(model.PrincipalId)
 
-			switch model.Status {
-			case PrivilegedAccessGroupScheduleRequestStatusDenied,
-				PrivilegedAccessGroupScheduleRequestStatusFailed,
-				PrivilegedAccessGroupScheduleRequestStatusGranted,
-				PrivilegedAccessGroupScheduleRequestStatusPendingAdminDecision,
-				PrivilegedAccessGroupScheduleRequestStatusPendingApproval,
-				PrivilegedAccessGroupScheduleRequestStatusPendingProvisioning,
-				PrivilegedAccessGroupScheduleRequestStatusPendingScheduleCreation:
-				requests, listErr := listAssignmentRequestsForSchedule(ctx, client, resourceId.GroupId, resourceId.ID())
-				if listErr != nil {
-					return fmt.Errorf("listing requests for cancellation of %s: %v", resourceId.ID(), listErr)
-				}
-				latest := pickLatestAssignmentRequest(requests)
-				if latest == nil || latest.Id == nil || *latest.Id == "" {
-					return metadata.MarkAsGone(resourceId)
-				}
-				return cancelAssignmentRequest(ctx, metadata, client, stable.NewIdentityGovernancePrivilegedAccessGroupAssignmentScheduleRequestID(*latest.Id))
-			case PrivilegedAccessGroupScheduleRequestStatusProvisioned,
-				PrivilegedAccessGroupScheduleRequestStatusScheduleCreated:
-				return revokeAssignmentRequest(ctx, metadata, client, *resourceId, model)
-			case PrivilegedAccessGroupScheduleRequestStatusCanceled,
-				PrivilegedAccessGroupScheduleRequestStatusRevoked:
+			// Reconcile live remote state rather than trusting potentially stale Terraform status.
+			scheduleID := stable.NewIdentityGovernancePrivilegedAccessGroupAssignmentScheduleID(resourceId.ID())
+			schedResp, err := scheduleClient.GetPrivilegedAccessGroupAssignmentSchedule(ctx, scheduleID, privilegedaccessgroupassignmentschedule.DefaultGetPrivilegedAccessGroupAssignmentScheduleOperationOptions())
+			if err != nil && !response.WasNotFound(schedResp.HttpResponse) {
+				return fmt.Errorf("checking %s before deletion: %v", scheduleID, err)
+			}
+
+			if schedResp.Model != nil && !response.WasNotFound(schedResp.HttpResponse) {
+				return revokeAndVerifyAssignmentSchedule(ctx, scheduleClient, requestClient, *resourceId, model)
+			}
+
+			// Schedule is not active; check for an outstanding pending request to cancel by request UUID.
+			requests, listErr := listAssignmentRequestsForSchedule(ctx, requestClient, resourceId.GroupId, resourceId.ID())
+			if listErr != nil {
+				return fmt.Errorf("listing requests for cancellation of %s: %v", resourceId.ID(), listErr)
+			}
+			latest := pickLatestAssignmentRequest(requests)
+			if latest == nil || latest.Id == nil || *latest.Id == "" || isRemovalScheduleRequestAction(latest.Action) || !isPendingScheduleRequestStatus(pointer.From(latest.Status)) {
 				return metadata.MarkAsGone(resourceId)
 			}
 
-			return fmt.Errorf("unable to destroy due to unknown status: %s", model.Status)
+			reqID := stable.NewIdentityGovernancePrivilegedAccessGroupAssignmentScheduleRequestID(*latest.Id)
+			cancelResp, cancelErr := requestClient.CancelPrivilegedAccessGroupAssignmentScheduleRequest(ctx, reqID, privilegedaccessgroupassignmentschedulerequest.DefaultCancelPrivilegedAccessGroupAssignmentScheduleRequestOperationOptions())
+			if cancelErr != nil {
+				if response.WasNotFound(cancelResp.HttpResponse) {
+					// Confirm the schedule did not transition to provisioned during the cancel race.
+					recheckResp, recheckErr := scheduleClient.GetPrivilegedAccessGroupAssignmentSchedule(ctx, scheduleID, privilegedaccessgroupassignmentschedule.DefaultGetPrivilegedAccessGroupAssignmentScheduleOperationOptions())
+					if recheckErr != nil && !response.WasNotFound(recheckResp.HttpResponse) {
+						return fmt.Errorf("re-checking %s after cancel 404: %v", scheduleID, recheckErr)
+					}
+					if recheckResp.Model != nil && !response.WasNotFound(recheckResp.HttpResponse) {
+						return revokeAndVerifyAssignmentSchedule(ctx, scheduleClient, requestClient, *resourceId, model)
+					}
+					return metadata.MarkAsGone(resourceId)
+				}
+				return fmt.Errorf("canceling %s: %v", reqID, cancelErr)
+			}
+
+			return nil
 		},
 	}
+}
+
+// waitForAssignmentScheduleMatch polls until the target schedule reflects model,
+// checking the submitted request by UUID on retries to detect asynchronous failures
+// or transitions to PendingApproval immediately.
+func waitForAssignmentScheduleMatch(
+	ctx context.Context,
+	scheduleClient *privilegedaccessgroupassignmentschedule.PrivilegedAccessGroupAssignmentScheduleClient,
+	requestClient *privilegedaccessgroupassignmentschedulerequest.PrivilegedAccessGroupAssignmentScheduleRequestClient,
+	resourceId *parse.PrivilegedAccessGroupScheduleId,
+	request *stable.PrivilegedAccessGroupAssignmentScheduleRequest,
+	model PrivilegedAccessGroupScheduleModel,
+	expirationConfigured bool,
+	startDateCheck bool,
+) (*stable.PrivilegedAccessGroupAssignmentSchedule, *stable.PrivilegedAccessGroupAssignmentScheduleRequest, error) {
+	id := stable.NewIdentityGovernancePrivilegedAccessGroupAssignmentScheduleID(resourceId.ID())
+	var verifiedSchedule *stable.PrivilegedAccessGroupAssignmentSchedule
+	finalReq := request
+	attempt := 0
+
+	err := consistency.WaitUntil(ctx, schedulePollInitialDelay, schedulePollMaxDelay, func(ctx context.Context) (*bool, error) {
+		attempt++
+		getResp, err := scheduleClient.GetPrivilegedAccessGroupAssignmentSchedule(ctx, id, privilegedaccessgroupassignmentschedule.DefaultGetPrivilegedAccessGroupAssignmentScheduleOperationOptions())
+		if err != nil && !response.WasNotFound(getResp.HttpResponse) {
+			return nil, fmt.Errorf("waiting for %s: %+v", id, err)
+		}
+		if err == nil && getResp.Model != nil {
+			if scheduleMatchesModel(
+				&getResp.Model.ScheduleInfo,
+				getResp.Model.GroupId.GetOrZero(),
+				getResp.Model.PrincipalId.GetOrZero(),
+				string(getResp.Model.AccessId),
+				getResp.Model.Status.GetOrZero(),
+				model,
+				expirationConfigured,
+				startDateCheck,
+			) {
+				verifiedSchedule = getResp.Model
+				return pointer.To(true), nil
+			}
+		}
+
+		// After the first miss/stale read, inspect the submitted request by UUID so
+		// asynchronous Failed/Denied/Canceled or PendingApproval states surface immediately.
+		if attempt >= 2 && request != nil && request.Id != nil && *request.Id != "" {
+			reqID := stable.NewIdentityGovernancePrivilegedAccessGroupAssignmentScheduleRequestID(*request.Id)
+			reqResp, reqErr := requestClient.GetPrivilegedAccessGroupAssignmentScheduleRequest(ctx, reqID, privilegedaccessgroupassignmentschedulerequest.DefaultGetPrivilegedAccessGroupAssignmentScheduleRequestOperationOptions())
+			if reqErr == nil && reqResp.Model != nil {
+				finalReq = reqResp.Model
+				status := pointer.From(reqResp.Model.Status)
+				if isTerminalFailureScheduleRequestStatus(status) || status == PrivilegedAccessGroupScheduleRequestStatusCanceled {
+					return nil, fmt.Errorf("assignment schedule request %s transitioned to terminal state %q", *request.Id, status)
+				}
+				if isApprovalPendingScheduleRequestStatus(status) {
+					return pointer.To(true), nil
+				}
+			}
+		}
+
+		return pointer.To(false), nil
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("retrieving %s: %+v", id, err)
+	}
+	return verifiedSchedule, finalReq, nil
+}
+
+func revokeAndVerifyAssignmentSchedule(
+	ctx context.Context,
+	scheduleClient *privilegedaccessgroupassignmentschedule.PrivilegedAccessGroupAssignmentScheduleClient,
+	requestClient *privilegedaccessgroupassignmentschedulerequest.PrivilegedAccessGroupAssignmentScheduleRequestClient,
+	id parse.PrivilegedAccessGroupScheduleId,
+	model PrivilegedAccessGroupScheduleModel,
+) error {
+	principalID := model.PrincipalId
+	request := stable.PrivilegedAccessGroupAssignmentScheduleRequest{
+		AccessId:    stable.PrivilegedAccessGroupRelationships(id.Relationship),
+		PrincipalId: nullable.Value(principalID),
+		GroupId:     nullable.Value(id.GroupId),
+		Action:      pointer.To(stable.ScheduleRequestActions_AdminRemove),
+	}
+
+	resp, err := requestClient.CreatePrivilegedAccessGroupAssignmentScheduleRequest(ctx, request, privilegedaccessgroupassignmentschedulerequest.DefaultCreatePrivilegedAccessGroupAssignmentScheduleRequestOperationOptions())
+	if err != nil {
+		if response.WasNotFound(resp.HttpResponse) {
+			return nil
+		}
+		return fmt.Errorf("creating schedule removal request: %v", err)
+	}
+
+	var removeReqID string
+	if resp.Model != nil {
+		status := pointer.From(resp.Model.Status)
+		if isTerminalFailureScheduleRequestStatus(status) || status == PrivilegedAccessGroupScheduleRequestStatusCanceled {
+			return fmt.Errorf("schedule removal request failed with status %q", status)
+		}
+		if resp.Model.Id != nil {
+			removeReqID = *resp.Model.Id
+		}
+	}
+
+	scheduleID := stable.NewIdentityGovernancePrivilegedAccessGroupAssignmentScheduleID(id.ID())
+	attempt := 0
+	if err := consistency.WaitUntil(ctx, schedulePollInitialDelay, schedulePollMaxDelay, func(ctx context.Context) (*bool, error) {
+		attempt++
+		getResp, getErr := scheduleClient.GetPrivilegedAccessGroupAssignmentSchedule(ctx, scheduleID, privilegedaccessgroupassignmentschedule.DefaultGetPrivilegedAccessGroupAssignmentScheduleOperationOptions())
+		if getErr != nil {
+			if response.WasNotFound(getResp.HttpResponse) {
+				return pointer.To(true), nil
+			}
+			return nil, fmt.Errorf("verifying removal of %s: %+v", scheduleID, getErr)
+		}
+		if getResp.Model != nil && isInactiveScheduleStatus(getResp.Model.Status.GetOrZero()) {
+			return pointer.To(true), nil
+		}
+		if attempt >= 2 && removeReqID != "" {
+			reqID := stable.NewIdentityGovernancePrivilegedAccessGroupAssignmentScheduleRequestID(removeReqID)
+			reqResp, reqErr := requestClient.GetPrivilegedAccessGroupAssignmentScheduleRequest(ctx, reqID, privilegedaccessgroupassignmentschedulerequest.DefaultGetPrivilegedAccessGroupAssignmentScheduleRequestOperationOptions())
+			if reqErr == nil && reqResp.Model != nil {
+				status := pointer.From(reqResp.Model.Status)
+				if isTerminalFailureScheduleRequestStatus(status) || status == PrivilegedAccessGroupScheduleRequestStatusCanceled {
+					return nil, fmt.Errorf("schedule removal request %s transitioned to %q while schedule remained active", removeReqID, status)
+				}
+			}
+		}
+		return pointer.To(false), nil
+	}); err != nil {
+		return fmt.Errorf("verifying schedule removal for %s: %v", id.ID(), err)
+	}
+
+	return nil
 }
 
 func listAssignmentSchedulesByPrincipal(ctx context.Context, client *privilegedaccessgroupassignmentschedule.PrivilegedAccessGroupAssignmentScheduleClient, principalId string) (map[string]stable.PrivilegedAccessGroupAssignmentSchedule, error) {
@@ -406,10 +527,6 @@ func listAssignmentSchedulesByPrincipal(ctx context.Context, client *privilegeda
 func listAssignmentRequestsForSchedule(ctx context.Context, client *privilegedaccessgroupassignmentschedulerequest.PrivilegedAccessGroupAssignmentScheduleRequestClient, groupId, targetScheduleId string) ([]stable.PrivilegedAccessGroupAssignmentScheduleRequest, error) {
 	options := privilegedaccessgroupassignmentschedulerequest.ListPrivilegedAccessGroupAssignmentScheduleRequestsOperationOptions{
 		Filter: pointer.To(fmt.Sprintf("groupId eq '%s' and targetScheduleId eq '%s'", odata.EscapeSingleQuote(groupId), odata.EscapeSingleQuote(targetScheduleId))),
-		OrderBy: pointer.To(odata.OrderBy{
-			Field:     "createdDateTime",
-			Direction: odata.Descending,
-		}),
 	}
 	resp, err := client.ListPrivilegedAccessGroupAssignmentScheduleRequests(ctx, options)
 	if err != nil {
@@ -466,41 +583,13 @@ func encodeAssignmentScheduleModel(model *PrivilegedAccessGroupScheduleModel, sc
 		}
 	}
 
-	// Preserve original ISO duration from request if Graph converted schedule expiration to afterDateTime.
-	if model.Duration == "" && request != nil && request.ScheduleInfo != nil && request.ScheduleInfo.Expiration != nil {
+	// Only recover original ISO duration from a completed request that is consistent
+	// with the returned schedule's effective span.
+	if model.Duration == "" && request != nil && !isPendingScheduleRequestStatus(pointer.From(request.Status)) && !isInactiveScheduleStatus(pointer.From(request.Status)) && request.ScheduleInfo != nil && request.ScheduleInfo.Expiration != nil {
 		if d := request.ScheduleInfo.Expiration.Duration.GetOrZero(); d != "" {
-			model.Duration = d
+			if schedule == nil || durationMatchesScheduleSpan(d, model.StartDate, model.ExpirationDate) {
+				model.Duration = d
+			}
 		}
 	}
-}
-
-func cancelAssignmentRequest(ctx context.Context, metadata sdk.ResourceMetaData, client *privilegedaccessgroupassignmentschedulerequest.PrivilegedAccessGroupAssignmentScheduleRequestClient, id stable.IdentityGovernancePrivilegedAccessGroupAssignmentScheduleRequestId) error {
-	if resp, err := client.CancelPrivilegedAccessGroupAssignmentScheduleRequest(ctx, id, privilegedaccessgroupassignmentschedulerequest.DefaultCancelPrivilegedAccessGroupAssignmentScheduleRequestOperationOptions()); err != nil {
-		if response.WasNotFound(resp.HttpResponse) {
-			return metadata.MarkAsGone(id)
-		}
-
-		return fmt.Errorf("canceling %s: %v", id, err)
-	}
-
-	return nil
-}
-
-func revokeAssignmentRequest(ctx context.Context, metadata sdk.ResourceMetaData, client *privilegedaccessgroupassignmentschedulerequest.PrivilegedAccessGroupAssignmentScheduleRequestClient, id parse.PrivilegedAccessGroupScheduleId, model PrivilegedAccessGroupScheduleModel) error {
-	request := stable.PrivilegedAccessGroupAssignmentScheduleRequest{
-		AccessId:    stable.PrivilegedAccessGroupRelationships(id.Relationship),
-		PrincipalId: nullable.Value(model.PrincipalId),
-		GroupId:     nullable.Value(id.GroupId),
-		Action:      pointer.To(stable.ScheduleRequestActions_AdminRemove),
-	}
-
-	if resp, err := client.CreatePrivilegedAccessGroupAssignmentScheduleRequest(ctx, request, privilegedaccessgroupassignmentschedulerequest.DefaultCreatePrivilegedAccessGroupAssignmentScheduleRequestOperationOptions()); err != nil {
-		if response.WasNotFound(resp.HttpResponse) {
-			return metadata.MarkAsGone(&id)
-		}
-
-		return fmt.Errorf("creating schedule removal request: %v", err)
-	}
-
-	return nil
 }

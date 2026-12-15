@@ -54,11 +54,14 @@ func (b *ClientBuilder) Build(ctx context.Context) (*Client, error) {
 		}
 	}
 
+	transportOpts := common.DefaultThrottlingTransportOptions()
+	transportOpts.Authorizer = authorizer
+
 	o := &common.ClientOptions{
 		Authorizer:  authorizer,
 		Environment: client.Environment,
 		TenantID:    client.TenantID,
-		Transport:   common.NewThrottlingTransport(sdkclient.NewDefaultTransport(), common.DefaultThrottlingTransportOptions()),
+		Transport:   common.NewThrottlingTransport(sdkclient.NewDefaultTransport(), transportOpts),
 
 		PartnerID:        b.PartnerID,
 		TerraformVersion: client.TerraformVersion,
