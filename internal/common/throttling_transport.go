@@ -239,11 +239,10 @@ func (t *ThrottlingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 			drainAndClose(resp.Body)
 
 			// If the server explicitly requested a Retry-After longer than the
-			// capped bucket cooldown, honor the extra wait locally on this request
-			// without stalling sibling traffic for the excess duration.
+			// capped bucket cooldown, honor the full Retry-After locally on this
+			// request without stalling sibling traffic beyond MaxBackoff.
 			if retryAfter > t.opts.MaxBackoff {
-				extra := retryAfter - t.opts.MaxBackoff
-				if err := t.opts.Sleep(ctx, extra); err != nil {
+				if err := t.opts.Sleep(ctx, retryAfter); err != nil {
 					return nil, err
 				}
 			}

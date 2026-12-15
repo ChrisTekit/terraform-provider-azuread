@@ -236,7 +236,7 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Read() sdk.ResourceFunc
 			}
 
 			if schedule == nil {
-				if request == nil || !shouldRetainRequestWithoutSchedule(pointer.From(request.Status), request.Action, request.ScheduleInfo, time.Now().UTC()) {
+				if request == nil || !shouldRetainRequestWithoutSchedule(pointer.From(request.Status), request.Action, request.CreatedDateTime.GetOrZero(), request.ScheduleInfo, time.Now().UTC()) {
 					return metadata.MarkAsGone(resourceId)
 				}
 			}
@@ -333,6 +333,10 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Update() sdk.ResourceFu
 			startDateCheck := metadata.ResourceData.HasChange("start_date")
 			verifiedSchedule, finalReq, err := waitForAssignmentScheduleMatch(ctx, scheduleClient, client, newResourceId, request, model, expirationConfigured, startDateCheck)
 			if err != nil {
+				if isTerminalScheduleRequestError(err) {
+					// Confirmed terminal failure means the update was rejected; restore the prior active schedule ID.
+					metadata.SetID(resourceId)
+				}
 				return err
 			}
 
@@ -513,7 +517,7 @@ func waitForAssignmentScheduleMatch(
 				finalReq = reqResp.Model
 				status := pointer.From(reqResp.Model.Status)
 				if isTerminalFailureScheduleRequestStatus(status) {
-					return nil, fmt.Errorf("assignment schedule request %s transitioned to terminal state %q", *request.Id, status)
+					return nil, terminalScheduleRequestError{requestID: *request.Id, status: status}
 				}
 				if isApprovalPendingScheduleRequestStatus(status) {
 					return pointer.To(true), nil
@@ -556,7 +560,7 @@ func waitForAssignmentScheduleMatch(
 				finalReq = reqResp.Model
 				status := pointer.From(reqResp.Model.Status)
 				if isTerminalFailureScheduleRequestStatus(status) {
-					return nil, fmt.Errorf("assignment schedule request %s transitioned to terminal state %q", *request.Id, status)
+					return nil, terminalScheduleRequestError{requestID: *request.Id, status: status}
 				}
 				if isApprovalPendingScheduleRequestStatus(status) {
 					return pointer.To(true), nil
@@ -567,7 +571,7 @@ func waitForAssignmentScheduleMatch(
 		return pointer.To(false), nil
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("retrieving %s: %+v", id, err)
+		return nil, nil, fmt.Errorf("retrieving %s: %w", id, err)
 	}
 	return verifiedSchedule, finalReq, nil
 }

@@ -4,6 +4,7 @@
 package identitygovernance
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -232,11 +233,30 @@ func isPendingScheduleRequestStatus(status string) bool {
 	return false
 }
 
+// terminalScheduleRequestError marks a confirmed terminal failure (Failed,
+// Denied, Canceled, Revoked) of a submitted PIM schedule request so Update can
+// safely restore the prior active schedule ID instead of leaving a failed target ID.
+type terminalScheduleRequestError struct {
+	requestID string
+	status    string
+}
+
+func (e terminalScheduleRequestError) Error() string {
+	return fmt.Sprintf("schedule request %s transitioned to terminal state %q", e.requestID, e.status)
+}
+
+func isTerminalScheduleRequestError(err error) bool {
+	var target terminalScheduleRequestError
+	return errors.As(err, &target)
+}
+
+const recentGrantedRetainWindow = 10 * time.Minute
+
 // shouldRetainRequestWithoutSchedule reports whether a resource whose live
 // schedule GET returned 404 should remain in Terraform state based on its latest
-// request. Expired schedules, removals, and already-provisioned/granted requests
+// request. Expired schedules, removals, and stale provisioned/granted requests
 // whose schedule vanished are marked gone so access drift is never masked.
-func shouldRetainRequestWithoutSchedule(status string, action *stable.ScheduleRequestActions, scheduleInfo *stable.RequestSchedule, now time.Time) bool {
+func shouldRetainRequestWithoutSchedule(status string, action *stable.ScheduleRequestActions, createdDateTime string, scheduleInfo *stable.RequestSchedule, now time.Time) bool {
 	if isRemovalScheduleRequestAction(action) {
 		return false
 	}
@@ -245,6 +265,17 @@ func shouldRetainRequestWithoutSchedule(status string, action *stable.ScheduleRe
 	}
 	if isPendingScheduleRequestStatus(status) {
 		return true
+	}
+	if status == PrivilegedAccessGroupScheduleRequestStatusGranted {
+		if scheduleInfo != nil {
+			if startTime, ok := parseGraphTimestamp(scheduleInfo.StartDateTime.GetOrZero()); ok && startTime.After(now) {
+				return true
+			}
+		}
+		if created, ok := parseGraphTimestamp(createdDateTime); ok && now.Sub(created) < recentGrantedRetainWindow {
+			return true
+		}
+		return false
 	}
 	if status == PrivilegedAccessGroupScheduleRequestStatusScheduleCreated {
 		if scheduleInfo == nil {
