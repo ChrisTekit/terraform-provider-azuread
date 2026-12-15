@@ -724,11 +724,9 @@ func servicePrincipalResourceDelete(ctx context.Context, d *pluginsdk.ResourceDa
 
 	useExisting := d.Get("use_existing").(bool)
 
-	if !useExisting {
-		rootClient := meta.(*clients.Client)
-		rootClient.InvalidateCachesForPrincipalDeletion(id.ServicePrincipalId)
-		defer rootClient.InvalidateCachesForPrincipalDeletion(id.ServicePrincipalId)
-	}
+	rootClient := meta.(*clients.Client)
+	rootClient.InvalidateCachesForPrincipalDeletion(id.ServicePrincipalId)
+	defer rootClient.InvalidateCachesForPrincipalDeletion(id.ServicePrincipalId)
 
 	if _, err = client.DeleteServicePrincipal(ctx, *id, serviceprincipal.DefaultDeleteServicePrincipalOperationOptions()); !useExisting {
 		if err != nil {

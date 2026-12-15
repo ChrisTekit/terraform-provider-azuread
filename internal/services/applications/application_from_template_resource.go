@@ -240,6 +240,9 @@ func (r ApplicationFromTemplateResource) Delete() sdk.ResourceFunc {
 
 			applicationId := stable.NewApplicationID(id.ApplicationId)
 
+			metadata.Client.InvalidateCachesForApplicationDeletion()
+			defer metadata.Client.InvalidateCachesForApplicationDeletion()
+
 			if _, err = client.DeleteApplication(ctx, applicationId, application.DefaultDeleteApplicationOperationOptions()); err != nil {
 				return fmt.Errorf("deleting %s: %+v", id, err)
 			}

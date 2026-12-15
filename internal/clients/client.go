@@ -280,3 +280,11 @@ func (c *Client) InvalidateCachesForApplicationDeletion() {
 		c.IdentityGovernance.EligibilityScheduleCache.InvalidateAll()
 	}
 }
+
+// InvalidateDirectoryRoleAssignmentCache clears the tenant directory role assignment cache.
+func (c *Client) InvalidateDirectoryRoleAssignmentCache() {
+	if c == nil || c.DirectoryRoles == nil {
+		return
+	}
+	c.DirectoryRoles.DirectoryRoleAssignmentCache.InvalidateAll()
+}

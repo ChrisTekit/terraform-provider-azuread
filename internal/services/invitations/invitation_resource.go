@@ -246,6 +246,10 @@ func invitationResourceDelete(ctx context.Context, d *pluginsdk.ResourceData, me
 	client := meta.(*clients.Client).Invitations.UserClient
 	userId := stable.NewUserID(d.Get("user_id").(string))
 
+	rootClient := meta.(*clients.Client)
+	rootClient.InvalidateCachesForPrincipalDeletion(userId.UserId)
+	defer rootClient.InvalidateCachesForPrincipalDeletion(userId.UserId)
+
 	if _, err := client.DeleteUser(ctx, userId, user.DefaultDeleteUserOperationOptions()); err != nil {
 		return tf.ErrorDiagPathF(err, "id", "Deleting invited %s", userId)
 	}

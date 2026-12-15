@@ -159,7 +159,13 @@ func (c *ReadCache[T]) Get(
 		}
 
 		startGen := entry.gen
-		fetchCtx, fetchCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultSharedFetchWindow)
+		fetchWindow := defaultSharedFetchWindow
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+			if rem := time.Until(deadline); rem > fetchWindow {
+				fetchWindow = rem
+			}
+		}
+		fetchCtx, fetchCancel := context.WithTimeout(context.WithoutCancel(ctx), fetchWindow)
 		flight := &readCacheInFlight[T]{
 			gen:     startGen,
 			done:    make(chan struct{}),
@@ -279,46 +285,61 @@ func (c *ReadCache[T]) itemMapLookup(items map[string]T, targetKey string) (T, b
 	return zero, false
 }
 
-// Invalidate clears any cached listing for scopeKey and advances its generation
-// counter so in-flight listings started prior to this call cannot repopulate or
-// serve stale results.
+// Invalidate clears any cached listing for scopeKey, advances its generation
+// counter, and cancels any superseded in-flight listing so it stops making
+// unnecessary Graph calls and cannot repopulate or serve stale results.
 func (c *ReadCache[T]) Invalidate(scopeKey string) {
 	sKey := canonicalCacheKey(scopeKey)
 	if c == nil || sKey == "" {
 		return
 	}
+	var cancelSuperseded context.CancelFunc
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	entry, ok := c.entries[sKey]
-	if !ok {
-		return
+	if ok {
+		entry.gen++
+		entry.items = nil
+		entry.expiresAt = time.Time{}
+		if entry.inFlight != nil {
+			entry.inFlight.cancelled = true
+			cancelSuperseded = entry.inFlight.cancel
+			entry.inFlight = nil
+		}
+		if entry.activeFlights == 0 {
+			delete(c.entries, sKey)
+		}
 	}
-	entry.gen++
-	entry.items = nil
-	entry.expiresAt = time.Time{}
-	if entry.inFlight == nil && entry.activeFlights == 0 {
-		delete(c.entries, sKey)
+	c.mu.Unlock()
+	if cancelSuperseded != nil {
+		cancelSuperseded()
 	}
 }
 
-// InvalidateAll clears all cached listings and invalidates all in-flight fetches
-// across every scope (used for destructive operations whose affected scopes
-// cannot be enumerated cheaply, e.g. deleting a user, group, or service principal).
+// InvalidateAll clears all cached listings, invalidates and cancels all
+// in-flight fetches across every scope (used for destructive operations whose
+// affected scopes cannot be enumerated cheaply).
 func (c *ReadCache[T]) InvalidateAll() {
 	if c == nil {
 		return
 	}
+	var toCancel []context.CancelFunc
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	for k, entry := range c.entries {
 		entry.gen++
 		entry.items = nil
 		entry.expiresAt = time.Time{}
-		if entry.inFlight == nil && entry.activeFlights == 0 {
+		if entry.inFlight != nil {
+			entry.inFlight.cancelled = true
+			toCancel = append(toCancel, entry.inFlight.cancel)
+			entry.inFlight = nil
+		}
+		if entry.activeFlights == 0 {
 			delete(c.entries, k)
 		}
+	}
+	c.mu.Unlock()
+	for _, cancel := range toCancel {
+		cancel()
 	}
 }
 

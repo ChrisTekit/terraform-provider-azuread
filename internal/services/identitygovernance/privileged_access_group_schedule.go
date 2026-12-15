@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/go-azure-helpers/lang/pointer"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/common-types/stable"
 	"github.com/hashicorp/go-azure-sdk/sdk/nullable"
+	"github.com/hashicorp/go-azure-sdk/sdk/odata"
 	"github.com/hashicorp/terraform-provider-azuread/internal/helpers/tf/pluginsdk"
 	"github.com/hashicorp/terraform-provider-azuread/internal/helpers/tf/validation"
 	"github.com/hashicorp/terraform-provider-azuread/internal/sdk"
@@ -222,12 +223,68 @@ func isApprovalPendingScheduleRequestStatus(status string) bool {
 
 func isPendingScheduleRequestStatus(status string) bool {
 	switch status {
-	case PrivilegedAccessGroupScheduleRequestStatusGranted,
-		PrivilegedAccessGroupScheduleRequestStatusPendingAdminDecision,
+	case PrivilegedAccessGroupScheduleRequestStatusPendingAdminDecision,
 		PrivilegedAccessGroupScheduleRequestStatusPendingApproval,
 		PrivilegedAccessGroupScheduleRequestStatusPendingProvisioning,
 		PrivilegedAccessGroupScheduleRequestStatusPendingScheduleCreation:
 		return true
+	}
+	return false
+}
+
+// shouldRetainRequestWithoutSchedule reports whether a resource whose live
+// schedule GET returned 404 should remain in Terraform state based on its latest
+// request. Expired schedules, removals, and already-provisioned/granted requests
+// whose schedule vanished are marked gone so access drift is never masked.
+func shouldRetainRequestWithoutSchedule(status string, action *stable.ScheduleRequestActions, scheduleInfo *stable.RequestSchedule, now time.Time) bool {
+	if isRemovalScheduleRequestAction(action) {
+		return false
+	}
+	if isScheduleExpired(scheduleInfo, now) {
+		return false
+	}
+	if isPendingScheduleRequestStatus(status) {
+		return true
+	}
+	if status == PrivilegedAccessGroupScheduleRequestStatusScheduleCreated {
+		if scheduleInfo == nil {
+			return false
+		}
+		startTime, ok := parseGraphTimestamp(scheduleInfo.StartDateTime.GetOrZero())
+		return ok && startTime.After(now)
+	}
+	return false
+}
+
+// isRemovalNotFoundError returns true ONLY when a 400 Bad Request from
+// adminRemove explicitly indicates that the assignment/schedule does not exist
+// (never matching policy errors such as ActiveDurationTooShort).
+func isRemovalNotFoundError(o *odata.OData, err error) bool {
+	if o != nil && o.Error != nil && o.Error.Code != nil {
+		code := strings.ToLower(strings.TrimSpace(*o.Error.Code))
+		switch code {
+		case "roleassignmentdoesnotexist",
+			"roleeligibilitydoesnotexist",
+			"resourcenotfound",
+			"notfound",
+			"schedulenotfound",
+			"subjectnotfound",
+			"directoryobjectnotfound":
+			return true
+		case "activedurationtooshort":
+			return false
+		}
+	}
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "activedurationtooshort") {
+			return false
+		}
+		for _, tok := range []string{"roleassignmentdoesnotexist", "roleeligibilitydoesnotexist", "schedulenotfound"} {
+			if strings.Contains(msg, tok) {
+				return true
+			}
+		}
 	}
 	return false
 }

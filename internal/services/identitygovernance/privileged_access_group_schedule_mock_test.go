@@ -1212,6 +1212,9 @@ func TestPrivilegedAccessGroupAssignmentSchedule_RevokedRemoveScheduleCreatedAnd
 				},
 			})
 
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"value": []interface{}{}})
+
 		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules/"+fullID:
 			if !active.Load() {
 				w.WriteHeader(http.StatusNotFound)
@@ -1264,10 +1267,173 @@ func TestPrivilegedAccessGroupAssignmentSchedule_RevokedRemoveScheduleCreatedAnd
 		t.Fatalf("Delete failed on adminRemove status=Revoked: %v", diags)
 	}
 
-	// 3. M2: Delete of already-expired schedule (404 GET + Provisioned request + 400 adminRemove) must succeed.
+	// 3. M2: Delete of already-expired schedule (404 GET + Provisioned request + 400 RoleAssignmentDoesNotExist) must succeed.
 	phase.Store(3)
 	d.SetId(fullID)
 	if diags := res.DeleteContext(ctx, d, meta); diags.HasError() {
 		t.Fatalf("Delete failed on already-expired schedule with adminRemove 400: %v", diags)
+	}
+}
+
+// Regression test for Opus final H1/H2/M1 and Neon final H2:
+// - adminRemove 400 ActiveDurationTooShort MUST fail closed (never drop state).
+// - Granted request with 404 schedule waits for Provisioned then revokes strictly.
+// - Read receiving status=Revoked schedule immediately marks resource gone.
+// - Read receiving 404 + expired ScheduleCreated request marks resource gone.
+func TestPrivilegedAccessGroupAssignmentSchedule_FinalSafetyAuditRegressions(t *testing.T) {
+	groupID := makeUUID(171, 1)
+	principalID := makeUUID(172, 1)
+	schedGUID := makeUUID(173, 1)
+	fullID := fmt.Sprintf("%s_member_%s", groupID, schedGUID)
+	reqID := makeUUID(174, 1)
+
+	var scenario atomic.Int32 // 1=activeDurationTooShort, 2=grantedThenProvisioned, 3=readRevokedStatus, 4=readExpiredScheduleCreated
+	var grantedPolls atomic.Int32
+	var revokedCalled atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"value": []interface{}{}})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules/"+fullID:
+			switch scenario.Load() {
+			case 3:
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":          fullID,
+					"groupId":     groupID,
+					"principalId": principalID,
+					"accessId":    "member",
+					"status":      "Revoked",
+					"scheduleInfo": map[string]interface{}{
+						"startDateTime": "2026-01-01T00:00:00Z",
+						"expiration":    map[string]interface{}{"type": "noExpiration"},
+					},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests":
+			switch scenario.Load() {
+			case 1:
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"value": []map[string]interface{}{
+						{"id": reqID, "action": "adminAssign", "targetScheduleId": fullID, "createdDateTime": "2026-12-15T00:00:00Z", "status": "Provisioned"},
+					},
+				})
+			case 2:
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"value": []map[string]interface{}{
+						{"id": reqID, "action": "adminAssign", "targetScheduleId": fullID, "createdDateTime": "2026-12-15T00:00:00Z", "status": "Granted"},
+					},
+				})
+			case 4:
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"value": []map[string]interface{}{
+						{
+							"id":               reqID,
+							"action":           "adminAssign",
+							"targetScheduleId": fullID,
+							"createdDateTime":  "2025-01-01T00:00:00Z",
+							"status":           "ScheduleCreated",
+							"scheduleInfo": map[string]interface{}{
+								"startDateTime": "2025-01-01T00:00:00Z",
+								"expiration":    map[string]interface{}{"type": "afterDateTime", "endDateTime": "2025-06-01T00:00:00Z"},
+							},
+						},
+					},
+				})
+			}
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/"+reqID:
+			status := "Granted"
+			if grantedPolls.Add(1) >= 2 {
+				status = "Provisioned"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":               reqID,
+				"targetScheduleId": fullID,
+				"status":           status,
+			})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests":
+			if scenario.Load() == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"error": map[string]interface{}{"code": "ActiveDurationTooShort", "message": "cannot remove within 5 minutes"},
+				})
+				return
+			}
+			revokedCalled.Store(true)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":               makeUUID(175, 1),
+				"action":           "adminRemove",
+				"targetScheduleId": fullID,
+				"status":           "Revoked",
+			})
+
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	wrapper := sdk.NewResourceWrapper(PrivilegedAccessGroupAssignmentScheduleResource{})
+	res, err := wrapper.Resource()
+	if err != nil {
+		t.Fatalf("wrapping resource: %v", err)
+	}
+	meta := buildMockIGClient(t, srv, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	makeData := func() *schema.ResourceData {
+		d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+			"group_id":             groupID,
+			"principal_id":         principalID,
+			"assignment_type":      "member",
+			"permanent_assignment": true,
+		})
+		d.SetId(fullID)
+		return d
+	}
+
+	// 1. Opus H1: ActiveDurationTooShort MUST fail Delete (never silently drop state).
+	scenario.Store(1)
+	if diags := res.DeleteContext(ctx, makeData(), meta); !diags.HasError() {
+		t.Fatalf("expected Delete to fail on 400 ActiveDurationTooShort")
+	}
+
+	// 2. Opus H2: Granted request waits until Provisioned, then issues adminRemove.
+	scenario.Store(2)
+	if diags := res.DeleteContext(ctx, makeData(), meta); diags.HasError() {
+		t.Fatalf("expected Granted -> Provisioned Delete to succeed, got: %v", diags)
+	}
+	if !revokedCalled.Load() {
+		t.Fatalf("expected Granted -> Provisioned Delete to call adminRemove")
+	}
+
+	// 3. Neon H2.1: Read receiving status=Revoked schedule marks resource gone.
+	scenario.Store(3)
+	dRevoked := makeData()
+	if diags := res.ReadContext(ctx, dRevoked, meta); diags.HasError() {
+		t.Fatalf("Read(revoked) failed: %v", diags)
+	}
+	if dRevoked.Id() != "" {
+		t.Fatalf("expected Revoked schedule to be marked gone, got ID %q", dRevoked.Id())
+	}
+
+	// 4. Opus M1 + Neon H2.2: Read receiving 404 + expired ScheduleCreated marks resource gone.
+	scenario.Store(4)
+	meta.IdentityGovernance.AssignmentScheduleCache.InvalidateAll()
+	dExpired := makeData()
+	if diags := res.ReadContext(ctx, dExpired, meta); diags.HasError() {
+		t.Fatalf("Read(expired ScheduleCreated) failed: %v", diags)
+	}
+	if dExpired.Id() != "" {
+		t.Fatalf("expected expired ScheduleCreated schedule to be marked gone, got ID %q", dExpired.Id())
 	}
 }

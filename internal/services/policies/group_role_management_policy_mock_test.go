@@ -15,7 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/go-azure-helpers/lang/pointer"
+	"github.com/hashicorp/go-azure-sdk/microsoft-graph/common-types/stable"
 	"github.com/hashicorp/go-azure-sdk/sdk/environments"
+	"github.com/hashicorp/go-azure-sdk/sdk/nullable"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 	"github.com/hashicorp/terraform-provider-azuread/internal/clients"
@@ -767,5 +770,29 @@ func TestGroupRoleManagementPolicy_PartialMergeAndMissingODataTypeFallback(t *te
 	}
 	if iso8601DurationsEqual("PT30M", "PT40M") {
 		t.Fatalf("expected PT30M != PT40M")
+	}
+
+	// Neon H3: verification matching edge cases on real Graph responses.
+	// 1. Expiration disabled where Graph omits/clears maximumDuration.
+	if !policyRuleMatches(
+		stable.UnifiedRoleManagementPolicyExpirationRule{IsExpirationRequired: nullable.Value(false)},
+		stable.UnifiedRoleManagementPolicyExpirationRule{IsExpirationRequired: nullable.Value(false), MaximumDuration: nullable.Value("P180D")},
+	) {
+		t.Fatalf("expected disabled expiration rule to match when Graph clears maximumDuration")
+	}
+	// 2. Notification recipient email case normalization.
+	if !policyRuleMatches(
+		stable.UnifiedRoleManagementPolicyNotificationRule{NotificationRecipients: pointer.To([]string{"secops@contoso.com"})},
+		stable.UnifiedRoleManagementPolicyNotificationRule{NotificationRecipients: pointer.To([]string{"SecOps@Contoso.com"})},
+	) {
+		t.Fatalf("expected case-insensitive notification recipient match")
+	}
+	// 3. Disabling approval with existing non-user/group stages (e.g. RequestorManager) must not time out.
+	mgrStages := []stable.UnifiedApprovalStage{{PrimaryApprovers: pointer.To([]stable.SubjectSet{stable.RequestorManager{}})}}
+	if !policyRuleMatches(
+		stable.UnifiedRoleManagementPolicyApprovalRule{Setting: &stable.ApprovalSettings{IsApprovalRequired: nullable.Value(false), ApprovalStages: &mgrStages}},
+		stable.UnifiedRoleManagementPolicyApprovalRule{Setting: &stable.ApprovalSettings{IsApprovalRequired: nullable.Value(false), ApprovalStages: &mgrStages}},
+	) {
+		t.Fatalf("expected disabled approval rule to skip non-user/group stage comparison")
 	}
 }

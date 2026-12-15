@@ -173,11 +173,12 @@ func appRoleAssignmentResourceCreate(ctx context.Context, d *pluginsdk.ResourceD
 	d.SetId(id.ID())
 	cache.Invalidate(resourceId)
 
-	// Reuse the POST response directly when all state fields are present, avoiding a redundant GET.
+	// Reuse the POST response directly only when all state fields are non-null/non-empty
+	// (Graph may return JSON null for display names immediately on POST while populating them shortly after).
 	if appRoleAssignmentModelComplete(appRoleAssignment) &&
-		appRoleAssignment.PrincipalDisplayName.IsSet() &&
-		appRoleAssignment.PrincipalType.IsSet() &&
-		appRoleAssignment.ResourceDisplayName.IsSet() {
+		!appRoleAssignment.PrincipalDisplayName.IsNull() && appRoleAssignment.PrincipalDisplayName.GetOrZero() != "" &&
+		!appRoleAssignment.PrincipalType.IsNull() && appRoleAssignment.PrincipalType.GetOrZero() != "" &&
+		!appRoleAssignment.ResourceDisplayName.IsNull() && appRoleAssignment.ResourceDisplayName.GetOrZero() != "" {
 		setAppRoleAssignmentState(d, appRoleAssignment)
 		return nil
 	}

@@ -283,6 +283,10 @@ func policyRuleMatches(got, want stable.UnifiedRoleManagementPolicyRule) bool {
 			}
 		}
 		if w.MaximumDuration.IsSet() && w.MaximumDuration.GetOrZero() != "" {
+			// When expiration is explicitly disabled, Graph may clear or omit maximumDuration.
+			if w.IsExpirationRequired.IsSet() && !w.IsExpirationRequired.GetOrZero() && g.MaximumDuration.GetOrZero() == "" {
+				return true
+			}
 			if !g.MaximumDuration.IsSet() || !iso8601DurationsEqual(g.MaximumDuration.GetOrZero(), w.MaximumDuration.GetOrZero()) {
 				return false
 			}
@@ -312,7 +316,9 @@ func policyRuleMatches(got, want stable.UnifiedRoleManagementPolicyRule) bool {
 				return false
 			}
 		}
-		if w.Setting.ApprovalStages != nil {
+		// Skip stage comparison when approval is disabled (avoids timing out on
+		// copied existing non-user/group approvers such as requestorManager/sponsors).
+		if w.Setting.ApprovalStages != nil && (!w.Setting.IsApprovalRequired.IsSet() || w.Setting.IsApprovalRequired.GetOrZero()) {
 			if !approvalStagesEqual(g.Setting.ApprovalStages, w.Setting.ApprovalStages) {
 				return false
 			}
@@ -359,7 +365,7 @@ func policyRuleMatches(got, want stable.UnifiedRoleManagementPolicyRule) bool {
 				return false
 			}
 		}
-		if !stringSlicesEqualUnordered(pointer.From(g.NotificationRecipients), pointer.From(w.NotificationRecipients)) {
+		if !stringSlicesEqualFoldUnordered(pointer.From(g.NotificationRecipients), pointer.From(w.NotificationRecipients)) {
 			return false
 		}
 		return true
@@ -410,6 +416,26 @@ func stringSlicesEqualUnordered(a, b []string) bool {
 	}
 	ac := append([]string(nil), a...)
 	bc := append([]string(nil), b...)
+	sort.Strings(ac)
+	sort.Strings(bc)
+	for i := range ac {
+		if ac[i] != bc[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func stringSlicesEqualFoldUnordered(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ac := make([]string, len(a))
+	bc := make([]string, len(b))
+	for i := range a {
+		ac[i] = strings.ToLower(strings.TrimSpace(a[i]))
+		bc[i] = strings.ToLower(strings.TrimSpace(b[i]))
+	}
 	sort.Strings(ac)
 	sort.Strings(bc)
 	for i := range ac {

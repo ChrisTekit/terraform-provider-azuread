@@ -247,6 +247,12 @@ func TestPrincipalScheduleCache_LastWaiterCancelDoesNotPoisonNextCallerAndEvicts
 		return nil, errors.New("boom")
 	})
 	cache.Invalidate("never-seen")
+
+	// Wait briefly for fetch1's goroutine to finish releasing activeFlights under cache lock.
+	deadline := time.Now().Add(2 * time.Second)
+	for cache.EntryCount() != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if got := cache.EntryCount(); got != 0 {
 		t.Fatalf("expected 0 leaked idle entries after invalidation/failure, got %d", got)
 	}

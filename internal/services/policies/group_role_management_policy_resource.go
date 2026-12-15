@@ -698,6 +698,9 @@ func (r GroupRoleManagementPolicyResource) Update() sdk.ResourceFunc {
 			client := metadata.Client.Policies.RoleManagementPolicyClient
 			cache := metadata.Client.Policies.GroupPolicyCache
 
+			// Preserve prior state if Update fails or verification times out.
+			metadata.ResourceData.Partial(true)
+
 			policyId, err := parse.ParseRoleManagementPolicyID(metadata.ResourceData.Id())
 			if err != nil {
 				return fmt.Errorf("parsing policy ID: %v", err)
@@ -727,6 +730,7 @@ func (r GroupRoleManagementPolicyResource) Update() sdk.ResourceFunc {
 			intendedRules := pointer.From(policyUpdate.Rules)
 			if len(intendedRules) == 0 || policyMatchesRules(current.Policy, intendedRules) {
 				metadata.SetID(current.PolicyID)
+				metadata.ResourceData.Partial(false)
 				metadata.SetOperationValue(groupPolicyHandoffKey{}, current)
 				return nil
 			}
@@ -745,6 +749,7 @@ func (r GroupRoleManagementPolicyResource) Update() sdk.ResourceFunc {
 			}
 
 			metadata.SetID(verified.PolicyID)
+			metadata.ResourceData.Partial(false)
 			metadata.SetOperationValue(groupPolicyHandoffKey{}, verified)
 
 			return nil
@@ -994,25 +999,33 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 
 	if len(model.ActivationRules) > 0 && shouldApplyPolicyAttrs(d, isCreate, "", "activation_rules.0.require_approval", "activation_rules.0.approval_stage") {
 		rule := stable.UnifiedRoleManagementPolicyApprovalRule{
-			Id: pointer.To("Approval_EndUser_Assignment"),
-			Setting: &stable.ApprovalSettings{
-				IsApprovalRequired: nullable.Value(model.ActivationRules[0].RequireApproval),
-			},
+			Id:      pointer.To("Approval_EndUser_Assignment"),
+			Setting: &stable.ApprovalSettings{},
 		}
 
-		if existingRule, ok := policyRules["Approval_EndUser_Assignment"].(stable.UnifiedRoleManagementPolicyApprovalRule); ok {
+		existingRule, hasExisting := policyRules["Approval_EndUser_Assignment"].(stable.UnifiedRoleManagementPolicyApprovalRule)
+		if hasExisting {
 			rule.Target = existingRule.Target
 
 			if existingRule.Setting != nil {
+				rule.Setting.IsApprovalRequired = existingRule.Setting.IsApprovalRequired
 				rule.Setting.ApprovalStages = existingRule.Setting.ApprovalStages
 			}
 		}
 
-		if model.ActivationRules[0].RequireApproval && len(model.ActivationRules[0].ApprovalStages) != 1 {
+		if attrShouldApply(d, isCreate, "", "activation_rules.0.require_approval") || !hasExisting || existingRule.Setting == nil || !existingRule.Setting.IsApprovalRequired.IsSet() {
+			rule.Setting.IsApprovalRequired = nullable.Value(model.ActivationRules[0].RequireApproval)
+		}
+
+		applyStages := shouldApplyPolicyAttrs(d, isCreate, "", "activation_rules.0.approval_stage")
+		if rule.Setting.IsApprovalRequired.GetOrZero() && applyStages && len(model.ActivationRules[0].ApprovalStages) != 1 {
+			return nil, fmt.Errorf("require_approval is true, but no approval_stages are provided")
+		}
+		if rule.Setting.IsApprovalRequired.GetOrZero() && !applyStages && (rule.Setting.ApprovalStages == nil || len(*rule.Setting.ApprovalStages) == 0) && len(model.ActivationRules[0].ApprovalStages) != 1 {
 			return nil, fmt.Errorf("require_approval is true, but no approval_stages are provided")
 		}
 
-		if shouldApplyPolicyAttrs(d, isCreate, "", "activation_rules.0.approval_stage") {
+		if applyStages {
 			approvalStages := make([]stable.UnifiedApprovalStage, 0)
 
 			for _, stage := range model.ActivationRules[0].ApprovalStages {
@@ -1083,86 +1096,99 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		updatedRules = append(updatedRules, rule)
 	}
 
-	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_assignments.0.admin_notifications") {
-		updatedRules = append(updatedRules, expandNotificationSettings(
-			"Notification_Admin_Admin_Eligibility",
-			policyRules,
-			model.NotificationRules[0].EligibleAssignments[0].AdminNotifications[0],
-			"Admin",
-		))
-	}
+	if len(model.NotificationRules) > 0 {
+		notif := model.NotificationRules[0]
 
-	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.active_assignments.0.admin_notifications") {
-		updatedRules = append(updatedRules, expandNotificationSettings(
-			"Notification_Admin_Admin_Assignment",
-			policyRules,
-			model.NotificationRules[0].ActiveAssignments[0].AdminNotifications[0],
-			"Admin",
-		))
-	}
-
-	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_activations.0.admin_notifications") {
-		updatedRules = append(updatedRules, expandNotificationSettings(
-			"Notification_Admin_EndUser_Assignment",
-			policyRules,
-			model.NotificationRules[0].EligibleActivations[0].AdminNotifications[0],
-			"Admin",
-		))
-	}
-
-	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_assignments.0.approver_notifications") {
-		updatedRules = append(updatedRules, expandNotificationSettings(
-			"Notification_Approver_Admin_Eligibility",
-			policyRules,
-			model.NotificationRules[0].EligibleAssignments[0].ApproverNotifications[0],
-			"Approver",
-		))
-	}
-
-	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.active_assignments.0.approver_notifications") {
-		updatedRules = append(updatedRules, expandNotificationSettings(
-			"Notification_Approver_Admin_Assignment",
-			policyRules,
-			model.NotificationRules[0].ActiveAssignments[0].ApproverNotifications[0],
-			"Approver",
-		))
-	}
-
-	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_activations.0.approver_notifications") {
-		updatedRules = append(updatedRules,
-			expandNotificationSettings(
-				"Notification_Approver_EndUser_Assignment",
+		if len(notif.EligibleAssignments) > 0 && len(notif.EligibleAssignments[0].AdminNotifications) > 0 &&
+			shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_assignments.0.admin_notifications") {
+			updatedRules = append(updatedRules, expandNotificationSettings(
+				"Notification_Admin_Admin_Eligibility",
 				policyRules,
-				model.NotificationRules[0].EligibleActivations[0].ApproverNotifications[0],
+				notif.EligibleAssignments[0].AdminNotifications[0],
+				"Admin",
+			))
+		}
+
+		if len(notif.ActiveAssignments) > 0 && len(notif.ActiveAssignments[0].AdminNotifications) > 0 &&
+			shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.active_assignments.0.admin_notifications") {
+			updatedRules = append(updatedRules, expandNotificationSettings(
+				"Notification_Admin_Admin_Assignment",
+				policyRules,
+				notif.ActiveAssignments[0].AdminNotifications[0],
+				"Admin",
+			))
+		}
+
+		if len(notif.EligibleActivations) > 0 && len(notif.EligibleActivations[0].AdminNotifications) > 0 &&
+			shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_activations.0.admin_notifications") {
+			updatedRules = append(updatedRules, expandNotificationSettings(
+				"Notification_Admin_EndUser_Assignment",
+				policyRules,
+				notif.EligibleActivations[0].AdminNotifications[0],
+				"Admin",
+			))
+		}
+
+		if len(notif.EligibleAssignments) > 0 && len(notif.EligibleAssignments[0].ApproverNotifications) > 0 &&
+			shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_assignments.0.approver_notifications") {
+			updatedRules = append(updatedRules, expandNotificationSettings(
+				"Notification_Approver_Admin_Eligibility",
+				policyRules,
+				notif.EligibleAssignments[0].ApproverNotifications[0],
 				"Approver",
 			))
-	}
+		}
 
-	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_assignments.0.assignee_notifications") {
-		updatedRules = append(updatedRules, expandNotificationSettings(
-			"Notification_Requestor_Admin_Eligibility",
-			policyRules,
-			model.NotificationRules[0].EligibleAssignments[0].AssigneeNotifications[0],
-			"Requestor",
-		))
-	}
+		if len(notif.ActiveAssignments) > 0 && len(notif.ActiveAssignments[0].ApproverNotifications) > 0 &&
+			shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.active_assignments.0.approver_notifications") {
+			updatedRules = append(updatedRules, expandNotificationSettings(
+				"Notification_Approver_Admin_Assignment",
+				policyRules,
+				notif.ActiveAssignments[0].ApproverNotifications[0],
+				"Approver",
+			))
+		}
 
-	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.active_assignments.0.assignee_notifications") {
-		updatedRules = append(updatedRules, expandNotificationSettings(
-			"Notification_Requestor_Admin_Assignment",
-			policyRules,
-			model.NotificationRules[0].ActiveAssignments[0].AssigneeNotifications[0],
-			"Requestor",
-		))
-	}
+		if len(notif.EligibleActivations) > 0 && len(notif.EligibleActivations[0].ApproverNotifications) > 0 &&
+			shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_activations.0.approver_notifications") {
+			updatedRules = append(updatedRules,
+				expandNotificationSettings(
+					"Notification_Approver_EndUser_Assignment",
+					policyRules,
+					notif.EligibleActivations[0].ApproverNotifications[0],
+					"Approver",
+				))
+		}
 
-	if shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_activations.0.assignee_notifications") {
-		updatedRules = append(updatedRules, expandNotificationSettings(
-			"Notification_Requestor_EndUser_Assignment",
-			policyRules,
-			model.NotificationRules[0].EligibleActivations[0].AssigneeNotifications[0],
-			"Requestor",
-		))
+		if len(notif.EligibleAssignments) > 0 && len(notif.EligibleAssignments[0].AssigneeNotifications) > 0 &&
+			shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_assignments.0.assignee_notifications") {
+			updatedRules = append(updatedRules, expandNotificationSettings(
+				"Notification_Requestor_Admin_Eligibility",
+				policyRules,
+				notif.EligibleAssignments[0].AssigneeNotifications[0],
+				"Requestor",
+			))
+		}
+
+		if len(notif.ActiveAssignments) > 0 && len(notif.ActiveAssignments[0].AssigneeNotifications) > 0 &&
+			shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.active_assignments.0.assignee_notifications") {
+			updatedRules = append(updatedRules, expandNotificationSettings(
+				"Notification_Requestor_Admin_Assignment",
+				policyRules,
+				notif.ActiveAssignments[0].AssigneeNotifications[0],
+				"Requestor",
+			))
+		}
+
+		if len(notif.EligibleActivations) > 0 && len(notif.EligibleActivations[0].AssigneeNotifications) > 0 &&
+			shouldApplyPolicyAttrs(d, isCreate, "", "notification_rules.0.eligible_activations.0.assignee_notifications") {
+			updatedRules = append(updatedRules, expandNotificationSettings(
+				"Notification_Requestor_EndUser_Assignment",
+				policyRules,
+				notif.EligibleActivations[0].AssigneeNotifications[0],
+				"Requestor",
+			))
+		}
 	}
 
 	return &stable.UnifiedRoleManagementPolicy{
