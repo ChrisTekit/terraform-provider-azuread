@@ -344,7 +344,7 @@ func (r PrivilegedAccessGroupEligibilityScheduleResource) Delete() sdk.ResourceF
 			}
 
 			if schedResp.Model != nil && !response.WasNotFound(schedResp.HttpResponse) {
-				return revokeAndVerifyEligibilitySchedule(ctx, scheduleClient, requestClient, *resourceId, model)
+				return revokeAndVerifyEligibilitySchedule(ctx, scheduleClient, requestClient, *resourceId, model, false)
 			}
 
 			requests, listErr := listEligibilityRequestsForSchedule(ctx, requestClient, resourceId.GroupId, resourceId.ID())
@@ -357,7 +357,7 @@ func (r PrivilegedAccessGroupEligibilityScheduleResource) Delete() sdk.ResourceF
 			}
 			latestStatus := pointer.From(latest.Status)
 			if isProvisionedScheduleRequestStatus(latestStatus) {
-				return revokeAndVerifyEligibilitySchedule(ctx, scheduleClient, requestClient, *resourceId, model)
+				return revokeAndVerifyEligibilitySchedule(ctx, scheduleClient, requestClient, *resourceId, model, true)
 			}
 			if !isPendingScheduleRequestStatus(latestStatus) {
 				return metadata.MarkAsGone(resourceId)
@@ -372,7 +372,7 @@ func (r PrivilegedAccessGroupEligibilityScheduleResource) Delete() sdk.ResourceF
 						return fmt.Errorf("re-checking %s after cancel 404: %v", scheduleID, recheckErr)
 					}
 					if recheckResp.Model != nil && !response.WasNotFound(recheckResp.HttpResponse) {
-						return revokeAndVerifyEligibilitySchedule(ctx, scheduleClient, requestClient, *resourceId, model)
+						return revokeAndVerifyEligibilitySchedule(ctx, scheduleClient, requestClient, *resourceId, model, false)
 					}
 					return metadata.MarkAsGone(resourceId)
 				}
@@ -398,7 +398,7 @@ func waitForEligibilityScheduleMatch(
 	var verifiedSchedule *stable.PrivilegedAccessGroupEligibilitySchedule
 	finalReq := request
 	attempt := 0
-	requestConfirmed := request == nil || request.Id == nil || *request.Id == "" || isProvisionedScheduleRequestStatus(pointer.From(request.Status))
+	requestConfirmed := request == nil || request.Id == nil || *request.Id == "" || isConfirmedScheduleRequestStatus(pointer.From(request.Status))
 
 	err := consistency.WaitUntil(ctx, schedulePollInitialDelay, schedulePollMaxDelay, func(ctx context.Context) (*bool, error) {
 		attempt++
@@ -418,7 +418,7 @@ func waitForEligibilityScheduleMatch(
 				if isApprovalPendingScheduleRequestStatus(status) {
 					return pointer.To(true), nil
 				}
-				if isProvisionedScheduleRequestStatus(status) {
+				if isConfirmedScheduleRequestStatus(status) {
 					requestConfirmed = true
 				}
 			}
@@ -476,6 +476,7 @@ func revokeAndVerifyEligibilitySchedule(
 	requestClient *privilegedaccessgroupeligibilityschedulerequest.PrivilegedAccessGroupEligibilityScheduleRequestClient,
 	id parse.PrivilegedAccessGroupScheduleId,
 	model PrivilegedAccessGroupScheduleModel,
+	allowBadRequestVerify bool,
 ) error {
 	request := stable.PrivilegedAccessGroupEligibilityScheduleRequest{
 		AccessId:    stable.PrivilegedAccessGroupRelationships(id.Relationship),
@@ -488,18 +489,18 @@ func revokeAndVerifyEligibilitySchedule(
 
 	resp, err := requestClient.CreatePrivilegedAccessGroupEligibilityScheduleRequest(ctx, request, privilegedaccessgroupeligibilityschedulerequest.DefaultCreatePrivilegedAccessGroupEligibilityScheduleRequestOperationOptions())
 	if err != nil {
-		if response.WasNotFound(resp.HttpResponse) {
+		if response.WasNotFound(resp.HttpResponse) || (allowBadRequestVerify && response.WasBadRequest(resp.HttpResponse)) {
 			verifyResp, verifyErr := scheduleClient.GetPrivilegedAccessGroupEligibilitySchedule(ctx, scheduleID, privilegedaccessgroupeligibilityschedule.DefaultGetPrivilegedAccessGroupEligibilityScheduleOperationOptions())
 			if verifyErr != nil {
 				if response.WasNotFound(verifyResp.HttpResponse) {
 					return nil
 				}
-				return fmt.Errorf("verifying removal after 404 for %s: %+v", scheduleID, verifyErr)
+				return fmt.Errorf("verifying removal after %d for %s: %+v", resp.HttpResponse.StatusCode, scheduleID, verifyErr)
 			}
 			if verifyResp.Model != nil && isInactiveScheduleStatus(verifyResp.Model.Status.GetOrZero()) {
 				return nil
 			}
-			return fmt.Errorf("removal request returned 404 while eligibility schedule %s remained active", scheduleID)
+			return fmt.Errorf("removal request returned %d while eligibility schedule %s remained active", resp.HttpResponse.StatusCode, scheduleID)
 		}
 		return fmt.Errorf("creating schedule removal request: %v", err)
 	}
@@ -507,7 +508,7 @@ func revokeAndVerifyEligibilitySchedule(
 	var removeReqID string
 	if resp.Model != nil {
 		status := pointer.From(resp.Model.Status)
-		if isTerminalFailureScheduleRequestStatus(status) {
+		if isTerminalFailureRemovalRequestStatus(status) {
 			return fmt.Errorf("schedule removal request failed with status %q", status)
 		}
 		if resp.Model.Id != nil {
@@ -533,7 +534,7 @@ func revokeAndVerifyEligibilitySchedule(
 			reqResp, reqErr := requestClient.GetPrivilegedAccessGroupEligibilityScheduleRequest(ctx, reqID, privilegedaccessgroupeligibilityschedulerequest.DefaultGetPrivilegedAccessGroupEligibilityScheduleRequestOperationOptions())
 			if reqErr == nil && reqResp.Model != nil {
 				status := pointer.From(reqResp.Model.Status)
-				if isTerminalFailureScheduleRequestStatus(status) {
+				if isTerminalFailureRemovalRequestStatus(status) {
 					return nil, fmt.Errorf("schedule removal request %s transitioned to %q while schedule remained active", removeReqID, status)
 				}
 			}

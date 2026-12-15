@@ -138,8 +138,9 @@ func (t *ThrottlingTransport) bucket(name string) *throttleBucket {
 	return b
 }
 
-// bucketForRequest isolates Graph workloads so throttling or a long Retry-After
-// in one backend service does not stall unrelated traffic.
+// bucketForRequest isolates PIM endpoints from general directory Graph calls so
+// PIM throttling does not stall unrelated directory traffic, while directory
+// endpoints that share Entra's tenant/app budget coordinate AIMD backoff together.
 func bucketForRequest(req *http.Request) string {
 	if req == nil || req.URL == nil {
 		return "graph_default"
@@ -150,16 +151,6 @@ func bucketForRequest(req *http.Request) string {
 		return "pim_group_schedules"
 	case strings.Contains(p, "/policies/rolemanagementpolic"):
 		return "pim_role_policies"
-	case strings.Contains(p, "/rolemanagement/directory/"), strings.Contains(p, "/directoryroles"):
-		return "directory_roles"
-	case strings.Contains(p, "/serviceprincipals"):
-		return "service_principals"
-	case strings.Contains(p, "/applications"):
-		return "applications"
-	case strings.Contains(p, "/groups"):
-		return "groups"
-	case strings.Contains(p, "/users"):
-		return "users"
 	default:
 		return "graph_default"
 	}
@@ -184,7 +175,8 @@ func (t *ThrottlingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		}
 	}()
 
-	for attempt := 0; ; attempt++ {
+	dispatchedAttempts := 0
+	for {
 		if err := t.waitForCooldown(ctx, b); err != nil {
 			return nil, err
 		}
@@ -201,7 +193,7 @@ func (t *ThrottlingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		}
 
 		attemptReq := req.Clone(ctx)
-		if attempt > 0 {
+		if dispatchedAttempts > 0 {
 			if req.GetBody != nil {
 				body, bodyErr := req.GetBody()
 				if bodyErr != nil {
@@ -222,6 +214,7 @@ func (t *ThrottlingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		} else {
 			origBodyDispatched = true
 		}
+		dispatchedAttempts++
 
 		resp, err := t.base.RoundTrip(attemptReq)
 		if err != nil {
@@ -239,7 +232,7 @@ func (t *ThrottlingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 			}
 			b.onThrottledAndRelease(epoch, t.opts.Now(), sharedDelay, t.opts.InitialBackoff, t.opts.MaxBackoff)
 
-			if !rewindable || attempt >= max429RetryAttempts {
+			if !rewindable || dispatchedAttempts > max429RetryAttempts {
 				return resp, nil
 			}
 

@@ -36,9 +36,10 @@ type ReadCache[T any] struct {
 	caseSensitiveItems bool
 	now                func() time.Time
 
-	mu        sync.Mutex
-	lastEvict time.Time
-	entries   map[string]*readCacheEntry[T]
+	mu                    sync.Mutex
+	lastEvict             time.Time
+	entriesAfterLastEvict int
+	entries               map[string]*readCacheEntry[T]
 }
 
 type readCacheEntry[T any] struct {
@@ -243,11 +244,16 @@ func (c *ReadCache[T]) maybeEvictLocked(now time.Time) {
 	if c.ttl > 0 && c.ttl < interval {
 		interval = c.ttl
 	}
-	if !c.lastEvict.IsZero() && now.Sub(c.lastEvict) < interval && len(c.entries) <= evictEntryThreshold {
+	growthLimit := evictEntryThreshold
+	if doubled := c.entriesAfterLastEvict * 2; doubled > growthLimit {
+		growthLimit = doubled
+	}
+	if !c.lastEvict.IsZero() && now.Sub(c.lastEvict) < interval && len(c.entries) <= growthLimit {
 		return
 	}
 	c.evictExpiredLocked(now)
 	c.lastEvict = now
+	c.entriesAfterLastEvict = len(c.entries)
 }
 
 func (c *ReadCache[T]) evictExpiredLocked(now time.Time) {

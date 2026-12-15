@@ -598,7 +598,7 @@ func TestPrivilegedAccessGroupAssignmentSchedule_FailedRemoveErrorsAndActiveRemo
 				active = false
 			}
 			mu.Unlock()
-			status := PrivilegedAccessGroupScheduleRequestStatusProvisioned
+			status := PrivilegedAccessGroupScheduleRequestStatusRevoked
 			if shouldFail {
 				status = PrivilegedAccessGroupScheduleRequestStatusFailed
 			}
@@ -1132,5 +1132,142 @@ func TestPrivilegedAccessGroupAssignmentSchedule_HardeningRegressions(t *testing
 	}
 	if !iso8601ScheduleDurationsEqual("P1D", "PT24H") {
 		t.Fatalf("expected P1D == PT24H")
+	}
+	// Opus v3 M1: accept both calendar (184d) and 30-day-month (180d) for P6M from March 1.
+	if !durationMatchesScheduleSpan("P6M", "2026-03-01T00:00:00Z", "2026-09-01T00:00:00Z") {
+		t.Fatalf("expected P6M to accept calendar 6-month end")
+	}
+	if !durationMatchesScheduleSpan("P6M", "2026-03-01T00:00:00Z", "2026-08-28T00:00:00Z") {
+		t.Fatalf("expected P6M to accept fixed 180-day end")
+	}
+}
+
+// Regression test for Opus v3 C1, H1, M2:
+// - adminRemove returning status "Revoked" succeeds once schedule is gone.
+// - PendingScheduleCreation -> ScheduleCreated succeeds on future-dated schedule Create.
+// - Expired/vanished schedule (404 GET + Provisioned latest request + 400 on adminRemove) succeeds once absence is confirmed.
+func TestPrivilegedAccessGroupAssignmentSchedule_RevokedRemoveScheduleCreatedAndExpiredDelete(t *testing.T) {
+	groupID := makeUUID(161, 1)
+	principalID := makeUUID(162, 1)
+	schedGUID := makeUUID(163, 1)
+	fullID := fmt.Sprintf("%s_member_%s", groupID, schedGUID)
+	reqID := makeUUID(164, 1)
+
+	var phase atomic.Int32 // 1=createScheduleCreated, 2=deleteRevoked, 3=deleteAlreadyExpired400
+	var active atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests":
+			switch phase.Load() {
+			case 1:
+				active.Store(true)
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":               reqID,
+					"action":           "adminAssign",
+					"accessId":         "member",
+					"groupId":          groupID,
+					"principalId":      principalID,
+					"targetScheduleId": fullID,
+					"status":           PrivilegedAccessGroupScheduleRequestStatusPendingScheduleCreation,
+				})
+			case 2:
+				active.Store(false)
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":               makeUUID(165, 1),
+					"action":           "adminRemove",
+					"accessId":         "member",
+					"groupId":          groupID,
+					"principalId":      principalID,
+					"targetScheduleId": fullID,
+					"status":           PrivilegedAccessGroupScheduleRequestStatusRevoked,
+				})
+			case 3:
+				// Simulate Graph returning 400 RoleAssignmentDoesNotExist for already-expired schedule.
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"error": map[string]interface{}{"code": "RoleAssignmentDoesNotExist", "message": "not found"},
+				})
+			}
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/"+reqID:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":               reqID,
+				"targetScheduleId": fullID,
+				"status":           PrivilegedAccessGroupScheduleRequestStatusScheduleCreated,
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"value": []map[string]interface{}{
+					{
+						"id":               reqID,
+						"action":           "adminAssign",
+						"targetScheduleId": fullID,
+						"createdDateTime":  "2026-12-15T00:00:00Z",
+						"status":           PrivilegedAccessGroupScheduleRequestStatusProvisioned,
+					},
+				},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules/"+fullID:
+			if !active.Load() {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":          fullID,
+				"groupId":     groupID,
+				"principalId": principalID,
+				"accessId":    "member",
+				"status":      "Provisioned",
+				"scheduleInfo": map[string]interface{}{
+					"startDateTime": "2027-01-01T00:00:00Z",
+					"expiration":    map[string]interface{}{"type": "noExpiration"},
+				},
+			})
+
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	wrapper := sdk.NewResourceWrapper(PrivilegedAccessGroupAssignmentScheduleResource{})
+	res, err := wrapper.Resource()
+	if err != nil {
+		t.Fatalf("wrapping resource: %v", err)
+	}
+	meta := buildMockIGClient(t, srv, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. H1: PendingScheduleCreation -> ScheduleCreated must succeed.
+	phase.Store(1)
+	d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"group_id":             groupID,
+		"principal_id":         principalID,
+		"assignment_type":      "member",
+		"permanent_assignment": true,
+		"start_date":           "2027-01-01T00:00:00Z",
+	})
+	if diags := res.CreateContext(ctx, d, meta); diags.HasError() {
+		t.Fatalf("Create failed on PendingScheduleCreation -> ScheduleCreated: %v", diags)
+	}
+
+	// 2. C1: Delete receiving status "Revoked" from adminRemove must succeed.
+	phase.Store(2)
+	if diags := res.DeleteContext(ctx, d, meta); diags.HasError() {
+		t.Fatalf("Delete failed on adminRemove status=Revoked: %v", diags)
+	}
+
+	// 3. M2: Delete of already-expired schedule (404 GET + Provisioned request + 400 adminRemove) must succeed.
+	phase.Store(3)
+	d.SetId(fullID)
+	if diags := res.DeleteContext(ctx, d, meta); diags.HasError() {
+		t.Fatalf("Delete failed on already-expired schedule with adminRemove 400: %v", diags)
 	}
 }

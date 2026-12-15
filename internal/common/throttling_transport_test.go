@@ -456,7 +456,7 @@ func TestThrottlingTransport_BucketIsolationCappedCooldownAndBodyClose(t *testin
 		case "/v1.0/applications/app1/owners":
 			w.Header().Set("Retry-After", "300")
 			w.WriteHeader(http.StatusTooManyRequests)
-		case "/v1.0/groups/g1":
+		case "/v1.0/policies/roleManagementPolicyAssignments":
 			w.Header().Set("Retry-After", "120")
 			w.WriteHeader(http.StatusServiceUnavailable)
 		default:
@@ -475,6 +475,8 @@ func TestThrottlingTransport_BucketIsolationCappedCooldownAndBodyClose(t *testin
 		},
 	})
 
+	// 429 with Retry-After=300 on applications (graph_default) must NOT block pim_group_schedules,
+	// and its shared bucket cooldown must be capped at MaxBackoff (5s).
 	reqApp, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1.0/applications/app1/owners", io.NopCloser(strings.NewReader("body")))
 	reqApp.GetBody = nil
 	respApp, err := tr.RoundTrip(reqApp)
@@ -483,24 +485,25 @@ func TestThrottlingTransport_BucketIsolationCappedCooldownAndBodyClose(t *testin
 	}
 	respApp.Body.Close()
 
-	reqUser, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/v1.0/users/u1", nil)
-	respUser, err := tr.RoundTrip(reqUser)
-	if err != nil || respUser.StatusCode != http.StatusOK {
-		t.Fatalf("users bucket stalled by applications 429: resp=%v err=%v", respUser, err)
+	reqPIM, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules/s1", nil)
+	respPIM, err := tr.RoundTrip(reqPIM)
+	if err != nil || respPIM.StatusCode != http.StatusOK {
+		t.Fatalf("pim_group_schedules bucket stalled by graph_default 429: resp=%v err=%v", respPIM, err)
 	}
-	respUser.Body.Close()
+	respPIM.Body.Close()
 
-	if rem := tr.bucket("applications").remainingCooldown(time.Now()); rem > 6*time.Second {
+	if rem := tr.bucket("graph_default").remainingCooldown(time.Now()); rem > 6*time.Second {
 		t.Fatalf("expected shared cooldown capped at MaxBackoff (5s), got %v", rem)
 	}
 
-	req503, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/v1.0/groups/g1", nil)
+	// HTTP 503 with Retry-After=120 on PIM policy bucket must not set a bucket-wide cooldown.
+	req503, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/v1.0/policies/roleManagementPolicyAssignments", nil)
 	resp503, err := tr.RoundTrip(req503)
 	if err != nil || resp503.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 passthrough, got resp=%v err=%v", resp503, err)
 	}
 	resp503.Body.Close()
-	if rem := tr.bucket("groups").remainingCooldown(time.Now()); rem > 0 {
+	if rem := tr.bucket("pim_role_policies").remainingCooldown(time.Now()); rem > 0 {
 		t.Fatalf("expected 503 not to set bucket-wide cooldown, got %v", rem)
 	}
 

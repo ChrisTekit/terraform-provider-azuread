@@ -302,10 +302,16 @@ func listAppRoleAssignedToBounded(ctx context.Context, client *approleassignedto
 	useTop := disableTop == nil || !disableTop.Load()
 	resp, err := run(useTop)
 	if err != nil && useTop && resp != nil && response.WasBadRequest(resp.Response) {
-		if disableTop != nil {
-			disableTop.Store(true)
+		retryResp, retryErr := run(false)
+		if retryErr == nil {
+			// Only disable $top permanently once removing $top proves the 400 was $top-specific.
+			if disableTop != nil {
+				disableTop.Store(true)
+			}
+			resp, err = retryResp, nil
+		} else {
+			resp, err = retryResp, retryErr
 		}
-		resp, err = run(false)
 	}
 	if err != nil {
 		return nil, err

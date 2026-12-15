@@ -232,6 +232,16 @@ func isPendingScheduleRequestStatus(status string) bool {
 	return false
 }
 
+func isConfirmedScheduleRequestStatus(status string) bool {
+	switch status {
+	case PrivilegedAccessGroupScheduleRequestStatusProvisioned,
+		PrivilegedAccessGroupScheduleRequestStatusGranted,
+		PrivilegedAccessGroupScheduleRequestStatusScheduleCreated:
+		return true
+	}
+	return false
+}
+
 func isProvisionedScheduleRequestStatus(status string) bool {
 	switch status {
 	case PrivilegedAccessGroupScheduleRequestStatusProvisioned,
@@ -247,6 +257,18 @@ func isTerminalFailureScheduleRequestStatus(status string) bool {
 		PrivilegedAccessGroupScheduleRequestStatusDenied,
 		PrivilegedAccessGroupScheduleRequestStatusCanceled,
 		PrivilegedAccessGroupScheduleRequestStatusRevoked:
+		return true
+	}
+	return false
+}
+
+// isTerminalFailureRemovalRequestStatus checks terminal failures for adminRemove
+// requests, where "Revoked" indicates successful revocation rather than failure.
+func isTerminalFailureRemovalRequestStatus(status string) bool {
+	switch status {
+	case PrivilegedAccessGroupScheduleRequestStatusFailed,
+		PrivilegedAccessGroupScheduleRequestStatusDenied,
+		PrivilegedAccessGroupScheduleRequestStatusCanceled:
 		return true
 	}
 	return false
@@ -354,16 +376,32 @@ func durationMatchesScheduleSpan(durationStr string, startStr, endStr string) bo
 	if !okStart || !okEnd {
 		return false
 	}
-	expectedEnd := startTime.AddDate(want.years, want.months, want.days).Add(want.timeDur)
-	diff := endTime.Sub(expectedEnd)
-	if diff < 0 {
-		diff = -diff
-	}
-	tolerance := 2 * time.Minute
+	tolerance := 5 * time.Minute
 	if want.years > 0 || want.months > 0 {
 		tolerance = 24 * time.Hour
 	}
-	return diff <= tolerance
+
+	absDiff := func(expected time.Time) time.Duration {
+		d := endTime.Sub(expected)
+		if d < 0 {
+			return -d
+		}
+		return d
+	}
+
+	// Accept exact calendar arithmetic (AddDate) or .NET/XML fixed 30-day month / 365-day year calculation.
+	calendarExpected := startTime.AddDate(want.years, want.months, want.days).Add(want.timeDur)
+	if absDiff(calendarExpected) <= tolerance {
+		return true
+	}
+	if want.years > 0 || want.months > 0 {
+		fixedDays := want.years*365 + want.months*30 + want.days
+		fixedExpected := startTime.Add(time.Duration(fixedDays)*24*time.Hour + want.timeDur)
+		if absDiff(fixedExpected) <= tolerance {
+			return true
+		}
+	}
+	return false
 }
 
 func isScheduleExpired(scheduleInfo *stable.RequestSchedule, now time.Time) bool {

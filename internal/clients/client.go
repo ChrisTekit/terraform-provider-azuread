@@ -275,4 +275,8 @@ func (c *Client) InvalidateCachesForApplicationDeletion() {
 	if c.DirectoryRoles != nil {
 		c.DirectoryRoles.DirectoryRoleAssignmentCache.InvalidateAll()
 	}
+	if c.IdentityGovernance != nil {
+		c.IdentityGovernance.AssignmentScheduleCache.InvalidateAll()
+		c.IdentityGovernance.EligibilityScheduleCache.InvalidateAll()
+	}
 }
