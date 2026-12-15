@@ -108,6 +108,10 @@ func directoryRoleMemberResourceCreate(ctx context.Context, d *pluginsdk.Resourc
 		ODataId: pointer.To(client.Client.BaseUri + memberId.ID()),
 	}
 
+	assignmentCache := meta.(*clients.Client).DirectoryRoles.DirectoryRoleAssignmentCache
+	assignmentCache.Invalidate(directoryRoleAssignmentCacheScope)
+	defer assignmentCache.Invalidate(directoryRoleAssignmentCacheScope)
+
 	if _, err = client.AddMemberRef(ctx, directoryRoleId, addMemberProperties, member.DefaultAddMemberRefOperationOptions()); err != nil {
 		return tf.ErrorDiagF(err, "Adding %s", id)
 	}
@@ -161,6 +165,10 @@ func directoryRoleMemberResourceDelete(ctx context.Context, d *pluginsdk.Resourc
 
 	tf.LockByName(directoryRoleMemberResourceName, id.DirectoryRoleId)
 	defer tf.UnlockByName(directoryRoleMemberResourceName, id.DirectoryRoleId)
+
+	assignmentCache := meta.(*clients.Client).DirectoryRoles.DirectoryRoleAssignmentCache
+	assignmentCache.Invalidate(directoryRoleAssignmentCacheScope)
+	defer assignmentCache.Invalidate(directoryRoleAssignmentCacheScope)
 
 	if _, err = client.RemoveMemberRef(ctx, *id, member.DefaultRemoveMemberRefOperationOptions()); err != nil {
 		return tf.ErrorDiagF(err, "Removing %s", id)

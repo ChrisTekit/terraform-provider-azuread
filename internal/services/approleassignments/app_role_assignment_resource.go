@@ -6,6 +6,7 @@ package approleassignments
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -16,13 +17,20 @@ import (
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/common-types/stable"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/serviceprincipals/stable/approleassignedto"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/serviceprincipals/stable/serviceprincipal"
+	sdkclient "github.com/hashicorp/go-azure-sdk/sdk/client"
 	"github.com/hashicorp/go-azure-sdk/sdk/nullable"
 	"github.com/hashicorp/go-azure-sdk/sdk/odata"
 	"github.com/hashicorp/terraform-provider-azuread/internal/clients"
+	"github.com/hashicorp/terraform-provider-azuread/internal/common"
 	"github.com/hashicorp/terraform-provider-azuread/internal/helpers/tf"
 	"github.com/hashicorp/terraform-provider-azuread/internal/helpers/tf/pluginsdk"
 	"github.com/hashicorp/terraform-provider-azuread/internal/helpers/tf/validation"
 	"github.com/hashicorp/terraform-provider-azuread/internal/services/approleassignments/migrations"
+)
+
+const (
+	appRoleAssignedToPageSize = int64(999)
+	appRoleAssignedToMaxPages = 2
 )
 
 func appRoleAssignmentResource() *pluginsdk.Resource {
@@ -106,12 +114,19 @@ func appRoleAssignmentResource() *pluginsdk.Resource {
 func appRoleAssignmentResourceCreate(ctx context.Context, d *pluginsdk.ResourceData, meta interface{}) pluginsdk.Diagnostics {
 	client := meta.(*clients.Client).AppRoleAssignments.AppRoleAssignedToClient
 	servicePrincipalClient := meta.(*clients.Client).AppRoleAssignments.ServicePrincipalClient
+	cache := meta.(*clients.Client).AppRoleAssignments.AppRoleAssignmentCache
 
 	appRoleId := d.Get("app_role_id").(string)
 	principalId := d.Get("principal_object_id").(string)
 	resourceId := d.Get("resource_object_id").(string)
 
-	if resp, err := servicePrincipalClient.GetServicePrincipal(ctx, stable.NewServicePrincipalID(resourceId), serviceprincipal.DefaultGetServicePrincipalOperationOptions()); err != nil {
+	cache.Invalidate(resourceId)
+	defer cache.Invalidate(resourceId)
+
+	spOpts := serviceprincipal.GetServicePrincipalOperationOptions{
+		Select: &[]string{"id"},
+	}
+	if resp, err := servicePrincipalClient.GetServicePrincipal(ctx, stable.NewServicePrincipalID(resourceId), spOpts); err != nil {
 		if response.WasNotFound(resp.HttpResponse) {
 			return tf.ErrorDiagPathF(err, "principal_object_id", "Service principal not found for resource (Object ID: %q)", resourceId)
 		}
@@ -155,19 +170,48 @@ func appRoleAssignmentResourceCreate(ctx context.Context, d *pluginsdk.ResourceD
 
 	id := stable.NewServicePrincipalIdAppRoleAssignedToID(appRoleAssignment.ResourceId.GetOrZero(), pointer.From(appRoleAssignment.Id))
 	d.SetId(id.ID())
+	cache.Invalidate(resourceId)
 
-	return appRoleAssignmentResourceRead(ctx, d, meta)
+	// Reuse the POST response directly when all state fields are present, avoiding a redundant GET.
+	if appRoleAssignment.AppRoleId != nil &&
+		appRoleAssignment.PrincipalId.GetOrZero() != "" &&
+		appRoleAssignment.PrincipalDisplayName.IsSet() &&
+		appRoleAssignment.PrincipalType.IsSet() &&
+		appRoleAssignment.ResourceDisplayName.IsSet() {
+		setAppRoleAssignmentState(d, appRoleAssignment)
+		return nil
+	}
+
+	return appRoleAssignmentResourceReadDirect(ctx, d, meta, id)
 }
 
 func appRoleAssignmentResourceRead(ctx context.Context, d *pluginsdk.ResourceData, meta interface{}) pluginsdk.Diagnostics {
 	client := meta.(*clients.Client).AppRoleAssignments.AppRoleAssignedToClient
+	cache := meta.(*clients.Client).AppRoleAssignments.AppRoleAssignmentCache
 
 	id, err := stable.ParseServicePrincipalIdAppRoleAssignedToID(d.Id())
 	if err != nil {
 		return tf.ErrorDiagPathF(err, "id", "Parsing App Role Assignment ID")
 	}
 
-	resp, err := client.GetAppRoleAssignedTo(ctx, *id, approleassignedto.DefaultGetAppRoleAssignedToOperationOptions())
+	if cache != nil {
+		if cached, ok, cacheErr := cache.Get(ctx, id.ServicePrincipalId, id.AppRoleAssignmentId, func(ctx context.Context) (map[string]stable.AppRoleAssignment, error) {
+			return listAppRoleAssignedToBounded(ctx, client, stable.NewServicePrincipalID(id.ServicePrincipalId), appRoleAssignedToMaxPages)
+		}); cacheErr == nil && ok {
+			setAppRoleAssignmentState(d, &cached)
+			return nil
+		}
+	}
+
+	// Fall back on cache miss, truncated mega-collection, or listing error.
+	// Unexpected absence is always confirmed directly before removing from state.
+	return appRoleAssignmentResourceReadDirect(ctx, d, meta, *id)
+}
+
+func appRoleAssignmentResourceReadDirect(ctx context.Context, d *pluginsdk.ResourceData, meta interface{}, id stable.ServicePrincipalIdAppRoleAssignedToId) pluginsdk.Diagnostics {
+	client := meta.(*clients.Client).AppRoleAssignments.AppRoleAssignedToClient
+
+	resp, err := client.GetAppRoleAssignedTo(ctx, id, approleassignedto.DefaultGetAppRoleAssignedToOperationOptions())
 	if err != nil {
 		if response.WasNotFound(resp.HttpResponse) {
 			log.Printf("[DEBUG] %s was not found - removing from state!", id)
@@ -182,23 +226,76 @@ func appRoleAssignmentResourceRead(ctx context.Context, d *pluginsdk.ResourceDat
 		return tf.ErrorDiagF(errors.New("model was nil"), "retrieving %s", id)
 	}
 
+	setAppRoleAssignmentState(d, appRoleAssignment)
+	return nil
+}
+
+func setAppRoleAssignmentState(d *pluginsdk.ResourceData, appRoleAssignment *stable.AppRoleAssignment) {
 	tf.Set(d, "app_role_id", appRoleAssignment.AppRoleId)
 	tf.Set(d, "principal_display_name", appRoleAssignment.PrincipalDisplayName.GetOrZero())
 	tf.Set(d, "principal_object_id", appRoleAssignment.PrincipalId.GetOrZero())
 	tf.Set(d, "principal_type", appRoleAssignment.PrincipalType.GetOrZero())
 	tf.Set(d, "resource_display_name", appRoleAssignment.ResourceDisplayName.GetOrZero())
 	tf.Set(d, "resource_object_id", appRoleAssignment.ResourceId.GetOrZero())
+}
 
-	return nil
+func listAppRoleAssignedToBounded(ctx context.Context, client *approleassignedto.AppRoleAssignedToClient, spID stable.ServicePrincipalId, maxPages int) (map[string]stable.AppRoleAssignment, error) {
+	options := approleassignedto.ListAppRoleAssignedTosOperationOptions{
+		Select: &[]string{
+			"id",
+			"appRoleId",
+			"principalDisplayName",
+			"principalId",
+			"principalType",
+			"resourceDisplayName",
+			"resourceId",
+		},
+		Top: pointer.To(appRoleAssignedToPageSize),
+	}
+	opts := sdkclient.RequestOptions{
+		ContentType:         "application/json; charset=utf-8",
+		ExpectedStatusCodes: []int{http.StatusOK},
+		HttpMethod:          http.MethodGet,
+		OptionsObject:       options,
+		Pager:               common.NewBoundedODataNextLinkPager(maxPages),
+		Path:                fmt.Sprintf("%s/appRoleAssignedTo", spID.ID()),
+	}
+	req, err := client.Client.NewRequest(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := req.ExecutePaged(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var values struct {
+		Values *[]stable.AppRoleAssignment `json:"value"`
+	}
+	if err := resp.Unmarshal(&values); err != nil {
+		return nil, err
+	}
+	out := make(map[string]stable.AppRoleAssignment)
+	if values.Values != nil {
+		for _, item := range *values.Values {
+			if id := pointer.From(item.Id); id != "" {
+				out[id] = item
+			}
+		}
+	}
+	return out, nil
 }
 
 func appRoleAssignmentResourceDelete(ctx context.Context, d *pluginsdk.ResourceData, meta interface{}) pluginsdk.Diagnostics {
 	client := meta.(*clients.Client).AppRoleAssignments.AppRoleAssignedToClient
+	cache := meta.(*clients.Client).AppRoleAssignments.AppRoleAssignmentCache
 
 	id, err := stable.ParseServicePrincipalIdAppRoleAssignedToID(d.Id())
 	if err != nil {
 		return tf.ErrorDiagPathF(err, "id", "Parsing App Role Assignment ID")
 	}
+
+	cache.Invalidate(id.ServicePrincipalId)
+	defer cache.Invalidate(id.ServicePrincipalId)
 
 	if _, err = client.DeleteAppRoleAssignedTo(ctx, *id, approleassignedto.DefaultDeleteAppRoleAssignedToOperationOptions()); err != nil {
 		return tf.ErrorDiagPathF(err, "id", "Deleting %s: %v", id, err)

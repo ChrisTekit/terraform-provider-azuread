@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hashicorp/go-azure-sdk/sdk/odata"
 )
 
 const (
@@ -28,8 +30,9 @@ const (
 //   - Callers MUST confirm unexpected absence (found=false) directly before
 //     marking a resource gone.
 type ReadCache[T any] struct {
-	ttl time.Duration
-	now func() time.Time
+	ttl                  time.Duration
+	caseSensitiveItems   bool
+	now                  func() time.Time
 
 	mu      sync.Mutex
 	entries map[string]*readCacheEntry[T]
@@ -51,7 +54,7 @@ type readCacheInFlight[T any] struct {
 	err     error
 }
 
-// NewReadCache creates a new ReadCache with the given TTL (defaulting to 15m).
+// NewReadCache creates a new ReadCache with case-insensitive scope and item keys (defaulting TTL to 15m).
 func NewReadCache[T any](ttl time.Duration) *ReadCache[T] {
 	if ttl <= 0 {
 		ttl = DefaultReadCacheTTL
@@ -63,8 +66,24 @@ func NewReadCache[T any](ttl time.Duration) *ReadCache[T] {
 	}
 }
 
+// NewCaseSensitiveItemReadCache creates a ReadCache whose scope keys are
+// case-insensitive (e.g. UUIDs) while item keys preserve exact case (e.g. base64
+// Graph assignment IDs where case is significant).
+func NewCaseSensitiveItemReadCache[T any](ttl time.Duration) *ReadCache[T] {
+	c := NewReadCache[T](ttl)
+	c.caseSensitiveItems = true
+	return c
+}
+
 func canonicalCacheKey(id string) string {
 	return strings.ToLower(strings.TrimSpace(id))
+}
+
+func (c *ReadCache[T]) normalizeItemKey(id string) string {
+	if c != nil && c.caseSensitiveItems {
+		return strings.TrimSpace(id)
+	}
+	return canonicalCacheKey(id)
 }
 
 // Get retrieves itemKey within scopeKey, coalescing concurrent lookups for the
@@ -77,14 +96,14 @@ func (c *ReadCache[T]) Get(
 ) (T, bool, error) {
 	var zero T
 	sKey := canonicalCacheKey(scopeKey)
-	iKey := canonicalCacheKey(itemKey)
+	iKey := c.normalizeItemKey(itemKey)
 
 	if c == nil || sKey == "" {
 		items, err := fetch(ctx)
 		if err != nil {
 			return zero, false, err
 		}
-		v, ok := canonicalMapLookup(items, iKey)
+		v, ok := c.itemMapLookup(items, iKey)
 		return v, ok, nil
 	}
 
@@ -152,7 +171,7 @@ func (c *ReadCache[T]) Get(
 			if err == nil {
 				normalized = make(map[string]T, len(rawItems))
 				for k, v := range rawItems {
-					normalized[canonicalCacheKey(k)] = v
+					normalized[c.normalizeItemKey(k)] = v
 				}
 			}
 
@@ -211,10 +230,10 @@ func (c *ReadCache[T]) evictExpiredLocked(now time.Time) {
 	}
 }
 
-func canonicalMapLookup[T any](items map[string]T, targetKey string) (T, bool) {
+func (c *ReadCache[T]) itemMapLookup(items map[string]T, targetKey string) (T, bool) {
 	var zero T
 	for k, v := range items {
-		if canonicalCacheKey(k) == targetKey {
+		if c.normalizeItemKey(k) == targetKey {
 			return v, true
 		}
 	}
@@ -264,4 +283,39 @@ func (c *ReadCache[T]) InFlightWaitersForTesting(scopeKey string) int {
 		return e.inFlight.waiters
 	}
 	return 0
+}
+
+// BoundedODataNextLinkPager is an odata.CustomPager that follows at most
+// (maxPages - 1) @odata.nextLink hops so speculative read-cache population
+// never paginates unboundedly over mega-collections (e.g. Microsoft Graph SP
+// appRoleAssignedTo). Any item beyond the cached prefix falls back cleanly to a
+// direct GET on cache miss.
+type BoundedODataNextLinkPager struct {
+	NextLink  *odata.Link `json:"@odata.nextLink"`
+	remaining int
+}
+
+// NewBoundedODataNextLinkPager returns a pager that fetches at most maxPages
+// total pages (clamped to >= 1).
+func NewBoundedODataNextLinkPager(maxPages int) *BoundedODataNextLinkPager {
+	if maxPages < 1 {
+		maxPages = 1
+	}
+	return &BoundedODataNextLinkPager{
+		remaining: maxPages - 1,
+	}
+}
+
+func (p *BoundedODataNextLinkPager) NextPageLink() *odata.Link {
+	defer func() {
+		p.NextLink = nil
+	}()
+	if p.NextLink == nil || string(*p.NextLink) == "" {
+		return nil
+	}
+	if p.remaining <= 0 {
+		return nil
+	}
+	p.remaining--
+	return p.NextLink
 }

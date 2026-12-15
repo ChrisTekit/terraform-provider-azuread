@@ -4,6 +4,7 @@
 package client
 
 import (
+	"github.com/hashicorp/go-azure-sdk/microsoft-graph/common-types/stable"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/serviceprincipals/stable/approleassignedto"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/serviceprincipals/stable/serviceprincipal"
 	"github.com/hashicorp/terraform-provider-azuread/internal/common"
@@ -12,6 +13,8 @@ import (
 type Client struct {
 	AppRoleAssignedToClient *approleassignedto.AppRoleAssignedToClient
 	ServicePrincipalClient  *serviceprincipal.ServicePrincipalClient
+
+	AppRoleAssignmentCache *common.ReadCache[stable.AppRoleAssignment]
 }
 
 func NewClient(o *common.ClientOptions) (*Client, error) {
@@ -30,5 +33,6 @@ func NewClient(o *common.ClientOptions) (*Client, error) {
 	return &Client{
 		AppRoleAssignedToClient: appRoleAssignedToClient,
 		ServicePrincipalClient:  servicePrincipalClient,
+		AppRoleAssignmentCache:  common.NewCaseSensitiveItemReadCache[stable.AppRoleAssignment](common.DefaultReadCacheTTL),
 	}, nil
 }
