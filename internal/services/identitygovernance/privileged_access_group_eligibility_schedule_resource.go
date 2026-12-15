@@ -205,7 +205,11 @@ func (r PrivilegedAccessGroupEligibilityScheduleResource) Read() sdk.ResourceFun
 			}
 
 			if schedule == nil {
-				if request == nil || isRemovalScheduleRequestAction(request.Action) || !isPendingScheduleRequestStatus(pointer.From(request.Status)) {
+				reqStatus := ""
+				if request != nil {
+					reqStatus = pointer.From(request.Status)
+				}
+				if request == nil || isRemovalScheduleRequestAction(request.Action) || (!isPendingScheduleRequestStatus(reqStatus) && reqStatus != PrivilegedAccessGroupScheduleRequestStatusScheduleCreated) {
 					return metadata.MarkAsGone(resourceId)
 				}
 			}
@@ -344,6 +348,9 @@ func (r PrivilegedAccessGroupEligibilityScheduleResource) Delete() sdk.ResourceF
 			}
 
 			if schedResp.Model != nil && !response.WasNotFound(schedResp.HttpResponse) {
+				if isInactiveScheduleStatus(schedResp.Model.Status.GetOrZero()) {
+					return metadata.MarkAsGone(resourceId)
+				}
 				return revokeAndVerifyEligibilitySchedule(ctx, scheduleClient, requestClient, *resourceId, model, false)
 			}
 
@@ -356,7 +363,7 @@ func (r PrivilegedAccessGroupEligibilityScheduleResource) Delete() sdk.ResourceF
 				return metadata.MarkAsGone(resourceId)
 			}
 			latestStatus := pointer.From(latest.Status)
-			if isProvisionedScheduleRequestStatus(latestStatus) {
+			if isConfirmedScheduleRequestStatus(latestStatus) {
 				return revokeAndVerifyEligibilitySchedule(ctx, scheduleClient, requestClient, *resourceId, model, true)
 			}
 			if !isPendingScheduleRequestStatus(latestStatus) {
@@ -490,17 +497,23 @@ func revokeAndVerifyEligibilitySchedule(
 	resp, err := requestClient.CreatePrivilegedAccessGroupEligibilityScheduleRequest(ctx, request, privilegedaccessgroupeligibilityschedulerequest.DefaultCreatePrivilegedAccessGroupEligibilityScheduleRequestOperationOptions())
 	if err != nil {
 		if response.WasNotFound(resp.HttpResponse) || (allowBadRequestVerify && response.WasBadRequest(resp.HttpResponse)) {
-			verifyResp, verifyErr := scheduleClient.GetPrivilegedAccessGroupEligibilitySchedule(ctx, scheduleID, privilegedaccessgroupeligibilityschedule.DefaultGetPrivilegedAccessGroupEligibilityScheduleOperationOptions())
-			if verifyErr != nil {
-				if response.WasNotFound(verifyResp.HttpResponse) {
-					return nil
+			statusCode := resp.HttpResponse.StatusCode
+			if err := consistency.WaitUntilConsecutive(ctx, schedulePollInitialDelay, schedulePollMaxDelay, 2, func(ctx context.Context) (*bool, error) {
+				verifyResp, verifyErr := scheduleClient.GetPrivilegedAccessGroupEligibilitySchedule(ctx, scheduleID, privilegedaccessgroupeligibilityschedule.DefaultGetPrivilegedAccessGroupEligibilityScheduleOperationOptions())
+				if verifyErr != nil {
+					if response.WasNotFound(verifyResp.HttpResponse) {
+						return pointer.To(true), nil
+					}
+					return nil, fmt.Errorf("verifying removal after %d for %s: %+v", statusCode, scheduleID, verifyErr)
 				}
-				return fmt.Errorf("verifying removal after %d for %s: %+v", resp.HttpResponse.StatusCode, scheduleID, verifyErr)
+				if verifyResp.Model != nil && isInactiveScheduleStatus(verifyResp.Model.Status.GetOrZero()) {
+					return pointer.To(true), nil
+				}
+				return nil, fmt.Errorf("removal request returned %d while eligibility schedule %s remained active", statusCode, scheduleID)
+			}); err != nil {
+				return err
 			}
-			if verifyResp.Model != nil && isInactiveScheduleStatus(verifyResp.Model.Status.GetOrZero()) {
-				return nil
-			}
-			return fmt.Errorf("removal request returned %d while eligibility schedule %s remained active", resp.HttpResponse.StatusCode, scheduleID)
+			return nil
 		}
 		return fmt.Errorf("creating schedule removal request: %v", err)
 	}

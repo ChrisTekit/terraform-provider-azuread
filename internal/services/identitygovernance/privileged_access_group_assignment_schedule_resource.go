@@ -206,7 +206,11 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Read() sdk.ResourceFunc
 			}
 
 			if schedule == nil {
-				if request == nil || isRemovalScheduleRequestAction(request.Action) || !isPendingScheduleRequestStatus(pointer.From(request.Status)) {
+				reqStatus := ""
+				if request != nil {
+					reqStatus = pointer.From(request.Status)
+				}
+				if request == nil || isRemovalScheduleRequestAction(request.Action) || (!isPendingScheduleRequestStatus(reqStatus) && reqStatus != PrivilegedAccessGroupScheduleRequestStatusScheduleCreated) {
 					return metadata.MarkAsGone(resourceId)
 				}
 			}
@@ -346,6 +350,9 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Delete() sdk.ResourceFu
 			}
 
 			if schedResp.Model != nil && !response.WasNotFound(schedResp.HttpResponse) {
+				if isInactiveScheduleStatus(schedResp.Model.Status.GetOrZero()) {
+					return metadata.MarkAsGone(resourceId)
+				}
 				return revokeAndVerifyAssignmentSchedule(ctx, scheduleClient, requestClient, *resourceId, model, false)
 			}
 
@@ -359,8 +366,8 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Delete() sdk.ResourceFu
 				return metadata.MarkAsGone(resourceId)
 			}
 			latestStatus := pointer.From(latest.Status)
-			if isProvisionedScheduleRequestStatus(latestStatus) {
-				// Guard against the visibility race where the schedule just transitioned to Provisioned.
+			if isConfirmedScheduleRequestStatus(latestStatus) {
+				// Guard against the visibility race where the schedule just transitioned to Provisioned/ScheduleCreated.
 				return revokeAndVerifyAssignmentSchedule(ctx, scheduleClient, requestClient, *resourceId, model, true)
 			}
 			if !isPendingScheduleRequestStatus(latestStatus) {
@@ -505,18 +512,24 @@ func revokeAndVerifyAssignmentSchedule(
 	resp, err := requestClient.CreatePrivilegedAccessGroupAssignmentScheduleRequest(ctx, request, privilegedaccessgroupassignmentschedulerequest.DefaultCreatePrivilegedAccessGroupAssignmentScheduleRequestOperationOptions())
 	if err != nil {
 		if response.WasNotFound(resp.HttpResponse) || (allowBadRequestVerify && response.WasBadRequest(resp.HttpResponse)) {
-			// Verify via live GET that the schedule is actually gone/inactive before returning success.
-			verifyResp, verifyErr := scheduleClient.GetPrivilegedAccessGroupAssignmentSchedule(ctx, scheduleID, privilegedaccessgroupassignmentschedule.DefaultGetPrivilegedAccessGroupAssignmentScheduleOperationOptions())
-			if verifyErr != nil {
-				if response.WasNotFound(verifyResp.HttpResponse) {
-					return nil
+			// Require 2 consecutive live absence/inactive confirmations before accepting 404/400 as removed.
+			statusCode := resp.HttpResponse.StatusCode
+			if err := consistency.WaitUntilConsecutive(ctx, schedulePollInitialDelay, schedulePollMaxDelay, 2, func(ctx context.Context) (*bool, error) {
+				verifyResp, verifyErr := scheduleClient.GetPrivilegedAccessGroupAssignmentSchedule(ctx, scheduleID, privilegedaccessgroupassignmentschedule.DefaultGetPrivilegedAccessGroupAssignmentScheduleOperationOptions())
+				if verifyErr != nil {
+					if response.WasNotFound(verifyResp.HttpResponse) {
+						return pointer.To(true), nil
+					}
+					return nil, fmt.Errorf("verifying removal after %d for %s: %+v", statusCode, scheduleID, verifyErr)
 				}
-				return fmt.Errorf("verifying removal after %d for %s: %+v", resp.HttpResponse.StatusCode, scheduleID, verifyErr)
+				if verifyResp.Model != nil && isInactiveScheduleStatus(verifyResp.Model.Status.GetOrZero()) {
+					return pointer.To(true), nil
+				}
+				return nil, fmt.Errorf("removal request returned %d while assignment schedule %s remained active", statusCode, scheduleID)
+			}); err != nil {
+				return err
 			}
-			if verifyResp.Model != nil && isInactiveScheduleStatus(verifyResp.Model.Status.GetOrZero()) {
-				return nil
-			}
-			return fmt.Errorf("removal request returned %d while assignment schedule %s remained active", resp.HttpResponse.StatusCode, scheduleID)
+			return nil
 		}
 		return fmt.Errorf("creating schedule removal request: %v", err)
 	}

@@ -60,7 +60,7 @@ type readCacheInFlight[T any] struct {
 	err       error
 }
 
-// NewReadCache creates a new ReadCache with case-insensitive scope and item keys (defaulting TTL to 15m).
+// NewReadCache creates a new ReadCache with case-insensitive scope and item keys (defaulting TTL to 5m).
 func NewReadCache[T any](ttl time.Duration) *ReadCache[T] {
 	if ttl <= 0 {
 		ttl = DefaultReadCacheTTL
