@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/hashicorp/go-azure-sdk/sdk/auth"
+	sdkclient "github.com/hashicorp/go-azure-sdk/sdk/client"
 	"github.com/hashicorp/go-azure-sdk/sdk/environments"
 	"github.com/hashicorp/terraform-provider-azuread/internal/common"
 )
@@ -57,6 +58,7 @@ func (b *ClientBuilder) Build(ctx context.Context) (*Client, error) {
 		Authorizer:  authorizer,
 		Environment: client.Environment,
 		TenantID:    client.TenantID,
+		Transport:   common.NewThrottlingTransport(sdkclient.NewDefaultTransport(), common.DefaultThrottlingTransportOptions()),
 
 		PartnerID:        b.PartnerID,
 		TerraformVersion: client.TerraformVersion,
