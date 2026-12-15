@@ -13,8 +13,10 @@ import (
 )
 
 const (
-	DefaultReadCacheTTL      = 15 * time.Minute
+	DefaultReadCacheTTL      = 5 * time.Minute
 	defaultSharedFetchWindow = 5 * time.Minute
+	defaultEvictInterval     = 30 * time.Second
+	evictEntryThreshold      = 256
 )
 
 // ReadCache is a TTL-evicting, singleflight, generation-guarded in-memory read
@@ -30,28 +32,31 @@ const (
 //   - Callers MUST confirm unexpected absence (found=false) directly before
 //     marking a resource gone.
 type ReadCache[T any] struct {
-	ttl                  time.Duration
-	caseSensitiveItems   bool
-	now                  func() time.Time
+	ttl                time.Duration
+	caseSensitiveItems bool
+	now                func() time.Time
 
-	mu      sync.Mutex
-	entries map[string]*readCacheEntry[T]
+	mu        sync.Mutex
+	lastEvict time.Time
+	entries   map[string]*readCacheEntry[T]
 }
 
 type readCacheEntry[T any] struct {
-	gen       uint64
-	items     map[string]T
-	expiresAt time.Time
-	inFlight  *readCacheInFlight[T]
+	gen           uint64
+	items         map[string]T
+	expiresAt     time.Time
+	inFlight      *readCacheInFlight[T]
+	activeFlights int
 }
 
 type readCacheInFlight[T any] struct {
-	gen     uint64
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiters int
-	res     map[string]T
-	err     error
+	gen       uint64
+	done      chan struct{}
+	cancel    context.CancelFunc
+	waiters   int
+	cancelled bool
+	res       map[string]T
+	err       error
 }
 
 // NewReadCache creates a new ReadCache with case-insensitive scope and item keys (defaulting TTL to 15m).
@@ -114,7 +119,7 @@ func (c *ReadCache[T]) Get(
 
 		c.mu.Lock()
 		now := c.now()
-		c.evictExpiredLocked(now)
+		c.maybeEvictLocked(now)
 
 		entry, ok := c.entries[sKey]
 		if !ok {
@@ -128,14 +133,14 @@ func (c *ReadCache[T]) Get(
 			return v, found, nil
 		}
 
-		if flight := entry.inFlight; flight != nil && flight.gen == entry.gen {
+		if flight := entry.inFlight; flight != nil && !flight.cancelled && flight.waiters > 0 && flight.gen == entry.gen {
 			flight.waiters++
 			c.mu.Unlock()
 
 			select {
 			case <-flight.done:
 				c.mu.Lock()
-				stale := entry.gen != flight.gen
+				stale := entry.gen != flight.gen || flight.cancelled
 				c.mu.Unlock()
 				if stale {
 					continue
@@ -147,7 +152,7 @@ func (c *ReadCache[T]) Get(
 				return v, found, nil
 
 			case <-ctx.Done():
-				c.releaseFlightWaiter(flight)
+				c.releaseFlightWaiter(entry, flight)
 				return zero, false, ctx.Err()
 			}
 		}
@@ -161,6 +166,7 @@ func (c *ReadCache[T]) Get(
 			waiters: 1,
 		}
 		entry.inFlight = flight
+		entry.activeFlights++
 		c.mu.Unlock()
 
 		go func() {
@@ -176,14 +182,17 @@ func (c *ReadCache[T]) Get(
 			}
 
 			c.mu.Lock()
+			entry.activeFlights--
 			flight.res = normalized
 			flight.err = err
 			if entry.inFlight == flight {
 				entry.inFlight = nil
 			}
-			if err == nil && entry.gen == startGen {
+			if err == nil && !flight.cancelled && entry.gen == startGen {
 				entry.items = normalized
 				entry.expiresAt = c.now().Add(c.ttl)
+			} else if entry.inFlight == nil && entry.activeFlights == 0 && entry.items == nil {
+				delete(c.entries, sKey)
 			}
 			close(flight.done)
 			c.mu.Unlock()
@@ -192,7 +201,7 @@ func (c *ReadCache[T]) Get(
 		select {
 		case <-flight.done:
 			c.mu.Lock()
-			stale := entry.gen != flight.gen
+			stale := entry.gen != flight.gen || flight.cancelled
 			c.mu.Unlock()
 			if stale {
 				continue
@@ -204,25 +213,49 @@ func (c *ReadCache[T]) Get(
 			return v, found, nil
 
 		case <-ctx.Done():
-			c.releaseFlightWaiter(flight)
+			c.releaseFlightWaiter(entry, flight)
 			return zero, false, ctx.Err()
 		}
 	}
 }
 
-func (c *ReadCache[T]) releaseFlightWaiter(flight *readCacheInFlight[T]) {
+func (c *ReadCache[T]) releaseFlightWaiter(entry *readCacheEntry[T], flight *readCacheInFlight[T]) {
 	c.mu.Lock()
 	flight.waiters--
-	shouldCancel := flight.waiters <= 0
+	shouldCancel := flight.waiters <= 0 && !flight.cancelled
+	if shouldCancel {
+		flight.cancelled = true
+		if entry.inFlight == flight {
+			entry.inFlight = nil
+		}
+	}
 	c.mu.Unlock()
 	if shouldCancel {
 		flight.cancel()
 	}
 }
 
+func (c *ReadCache[T]) maybeEvictLocked(now time.Time) {
+	if len(c.entries) == 0 {
+		return
+	}
+	interval := defaultEvictInterval
+	if c.ttl > 0 && c.ttl < interval {
+		interval = c.ttl
+	}
+	if !c.lastEvict.IsZero() && now.Sub(c.lastEvict) < interval && len(c.entries) <= evictEntryThreshold {
+		return
+	}
+	c.evictExpiredLocked(now)
+	c.lastEvict = now
+}
+
 func (c *ReadCache[T]) evictExpiredLocked(now time.Time) {
 	for k, e := range c.entries {
-		if e.inFlight == nil && e.items != nil && !now.Before(e.expiresAt) {
+		if e.inFlight != nil || e.activeFlights > 0 {
+			continue
+		}
+		if e.items == nil || !now.Before(e.expiresAt) {
 			e.items = nil
 			e.expiresAt = time.Time{}
 			delete(c.entries, k)
@@ -253,12 +286,34 @@ func (c *ReadCache[T]) Invalidate(scopeKey string) {
 
 	entry, ok := c.entries[sKey]
 	if !ok {
-		c.entries[sKey] = &readCacheEntry[T]{gen: 1}
 		return
 	}
 	entry.gen++
 	entry.items = nil
 	entry.expiresAt = time.Time{}
+	if entry.inFlight == nil && entry.activeFlights == 0 {
+		delete(c.entries, sKey)
+	}
+}
+
+// InvalidateAll clears all cached listings and invalidates all in-flight fetches
+// across every scope (used for destructive operations whose affected scopes
+// cannot be enumerated cheaply, e.g. deleting a user, group, or service principal).
+func (c *ReadCache[T]) InvalidateAll() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for k, entry := range c.entries {
+		entry.gen++
+		entry.items = nil
+		entry.expiresAt = time.Time{}
+		if entry.inFlight == nil && entry.activeFlights == 0 {
+			delete(c.entries, k)
+		}
+	}
 }
 
 // EntryCount returns the number of entries currently retained (for tests).

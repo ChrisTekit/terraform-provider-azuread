@@ -23,6 +23,7 @@ const (
 	defaultMaxBackoff     = 60 * time.Second
 	defaultMaxJitter      = 250 * time.Millisecond
 	maxDrainBodyBytes     = 1 << 20 // 1 MiB
+	max429RetryAttempts   = 30
 )
 
 // ThrottlingTransportOptions configures a ThrottlingTransport.
@@ -137,8 +138,8 @@ func (t *ThrottlingTransport) bucket(name string) *throttleBucket {
 	return b
 }
 
-// bucketForRequest isolates PIM endpoints from general directory Graph calls so
-// throttling in one Graph backend service does not stall unrelated traffic.
+// bucketForRequest isolates Graph workloads so throttling or a long Retry-After
+// in one backend service does not stall unrelated traffic.
 func bucketForRequest(req *http.Request) string {
 	if req == nil || req.URL == nil {
 		return "graph_default"
@@ -149,8 +150,24 @@ func bucketForRequest(req *http.Request) string {
 		return "pim_group_schedules"
 	case strings.Contains(p, "/policies/rolemanagementpolic"):
 		return "pim_role_policies"
+	case strings.Contains(p, "/rolemanagement/directory/"), strings.Contains(p, "/directoryroles"):
+		return "directory_roles"
+	case strings.Contains(p, "/serviceprincipals"):
+		return "service_principals"
+	case strings.Contains(p, "/applications"):
+		return "applications"
+	case strings.Contains(p, "/groups"):
+		return "groups"
+	case strings.Contains(p, "/users"):
+		return "users"
 	default:
 		return "graph_default"
+	}
+}
+
+func closeBodyIfPresent(body io.ReadCloser) {
+	if body != nil && body != http.NoBody {
+		_ = body.Close()
 	}
 }
 
@@ -160,6 +177,12 @@ func (t *ThrottlingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	ctx := req.Context()
 	b := t.bucket(bucketForRequest(req))
 	rewindable := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
+	origBodyDispatched := false
+	defer func() {
+		if !origBodyDispatched {
+			closeBodyIfPresent(req.Body)
+		}
+	}()
 
 	for attempt := 0; ; attempt++ {
 		if err := t.waitForCooldown(ctx, b); err != nil {
@@ -189,10 +212,15 @@ func (t *ThrottlingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 			}
 			if t.opts.Authorizer != nil {
 				if authErr := auth.SetAuthHeader(ctx, attemptReq, t.opts.Authorizer); authErr != nil {
+					if attemptReq.Body != req.Body {
+						closeBodyIfPresent(attemptReq.Body)
+					}
 					b.release()
 					return nil, authErr
 				}
 			}
+		} else {
+			origBodyDispatched = true
 		}
 
 		resp, err := t.base.RoundTrip(attemptReq)
@@ -205,19 +233,34 @@ func (t *ThrottlingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		// so queued waiters immediately observe updated cooldowns and limits.
 		if resp.StatusCode == http.StatusTooManyRequests {
 			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), t.opts.Now())
-			b.onThrottledAndRelease(epoch, t.opts.Now(), retryAfter, t.opts.InitialBackoff, t.opts.MaxBackoff)
+			sharedDelay := retryAfter
+			if sharedDelay > t.opts.MaxBackoff {
+				sharedDelay = t.opts.MaxBackoff
+			}
+			b.onThrottledAndRelease(epoch, t.opts.Now(), sharedDelay, t.opts.InitialBackoff, t.opts.MaxBackoff)
 
-			if !rewindable {
+			if !rewindable || attempt >= max429RetryAttempts {
 				return resp, nil
 			}
 
 			drainAndClose(resp.Body)
+
+			// If the server explicitly requested a Retry-After longer than the
+			// capped bucket cooldown, honor the extra wait locally on this request
+			// without stalling sibling traffic for the excess duration.
+			if retryAfter > t.opts.MaxBackoff {
+				extra := retryAfter - t.opts.MaxBackoff
+				if err := t.opts.Sleep(ctx, extra); err != nil {
+					return nil, err
+				}
+			}
 			continue
 		}
 
 		if resp.StatusCode == http.StatusServiceUnavailable {
-			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), t.opts.Now())
-			b.onUnavailableAndRelease(t.opts.Now(), retryAfter)
+			// Let the caller / SDK retryablehttp handle per-request 503 backoff
+			// without imposing a bucket-wide stall on unrelated requests.
+			b.release()
 			return resp, nil
 		}
 
@@ -372,21 +415,6 @@ func (b *throttleBucket) onThrottledAndRelease(attemptEpoch uint64, now time.Tim
 	until := now.Add(delay)
 	if until.After(b.cooldownUntil) {
 		b.cooldownUntil = until
-	}
-
-	b.inFlight--
-	b.wakeWaitersLocked()
-}
-
-func (b *throttleBucket) onUnavailableAndRelease(now time.Time, retryAfter time.Duration) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if retryAfter > 0 {
-		until := now.Add(retryAfter)
-		if until.After(b.cooldownUntil) {
-			b.cooldownUntil = until
-		}
 	}
 
 	b.inFlight--

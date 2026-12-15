@@ -1758,6 +1758,10 @@ func applicationResourceDelete(ctx context.Context, d *pluginsdk.ResourceData, m
 		return tf.ErrorDiagPathF(err, "id", "Parsing ID")
 	}
 
+	rootClient := meta.(*clients.Client)
+	rootClient.InvalidateCachesForApplicationDeletion()
+	defer rootClient.InvalidateCachesForApplicationDeletion()
+
 	if _, err = client.DeleteApplication(ctx, *id, application.DefaultDeleteApplicationOperationOptions()); err != nil {
 		return tf.ErrorDiagPathF(err, "id", "deleting %s: %v", id, err)
 	}

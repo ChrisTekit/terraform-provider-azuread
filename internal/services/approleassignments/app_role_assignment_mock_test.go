@@ -273,3 +273,102 @@ func TestAppRoleAssignment_CreateReusesPostResponseAndInvalidatesCache(t *testin
 		t.Fatalf("expected 1 DELETE, got %d", deleteCalls.Load())
 	}
 }
+
+// Regression test for Astra H6 & M8:
+// - Partial POST response + transient 404 on verification GET retains d.Id() and retries cleanly.
+// - HTTP 400 on $top=999 remembers DisableListTop and retries without $top.
+func TestAppRoleAssignment_PartialPostRetryAndTop400Fallback(t *testing.T) {
+	spID := "11111111-1111-1111-1111-111111111199"
+	principalID := "33333333-3333-3333-3333-333333333399"
+	roleID := "22222222-2222-2222-2222-222222222299"
+	createdID := "PartialPostId01"
+
+	var getAttempts, topBadRequests, noTopListCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/servicePrincipals/"+spID:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"id": spID})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.0/servicePrincipals/"+spID+"/appRoleAssignedTo":
+			// Omit principalDisplayName so Create falls back to WaitUntil verification.
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":         createdID,
+				"appRoleId":  roleID,
+				"principalId": principalID,
+				"resourceId": spID,
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == fmt.Sprintf("/v1.0/servicePrincipals/%s/appRoleAssignedTo/%s", spID, createdID):
+			if getAttempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":                   createdID,
+				"appRoleId":            roleID,
+				"principalId":          principalID,
+				"principalDisplayName": "Resolved Name",
+				"principalType":        "Group",
+				"resourceId":           spID,
+				"resourceDisplayName":  "Target API",
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/servicePrincipals/"+spID+"/appRoleAssignedTo":
+			if r.URL.Query().Get("$top") != "" {
+				topBadRequests.Add(1)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			noTopListCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"value": []map[string]interface{}{
+					{
+						"id":                   createdID,
+						"appRoleId":            roleID,
+						"principalId":          principalID,
+						"principalDisplayName": "Resolved Name",
+						"principalType":        "Group",
+						"resourceId":           spID,
+						"resourceDisplayName":  "Target API",
+					},
+				},
+			})
+
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	res := appRoleAssignmentResource()
+	meta := buildMockAppRoleAssignmentsClient(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"app_role_id":         roleID,
+		"principal_object_id": principalID,
+		"resource_object_id":  spID,
+	})
+	if diags := res.CreateContext(ctx, d, meta); diags.HasError() {
+		t.Fatalf("Create failed on transient 404 after partial POST: %v", diags)
+	}
+	if d.Id() == "" || d.Get("principal_display_name").(string) != "Resolved Name" {
+		t.Fatalf("expected retained ID and resolved display name, got id=%q name=%q", d.Id(), d.Get("principal_display_name"))
+	}
+
+	// Read triggers $top=999 -> 400 -> remembers DisableListTop and succeeds without $top.
+	if diags := res.ReadContext(ctx, d, meta); diags.HasError() {
+		t.Fatalf("Read failed on $top 400 fallback: %v", diags)
+	}
+	meta.AppRoleAssignments.AppRoleAssignmentCache.Invalidate(spID)
+	if diags := res.ReadContext(ctx, d, meta); diags.HasError() {
+		t.Fatalf("second Read failed: %v", diags)
+	}
+	if topBadRequests.Load() != 1 || noTopListCalls.Load() != 2 {
+		t.Fatalf("expected 1 $top 400 probe then 2 no-$top lists, got bad=%d noTop=%d", topBadRequests.Load(), noTopListCalls.Load())
+	}
+}

@@ -175,16 +175,27 @@ func TestGroupRoleManagementPolicy_SingleCallExpandedReadAndSelfHealingID(t *tes
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	diags := res.ReadContext(ctx, d, buildMockPoliciesClient(t, srv, nil))
+	meta := buildMockPoliciesClient(t, srv, nil)
+	diags := res.ReadContext(ctx, d, meta)
 	if diags.HasError() {
 		t.Fatalf("unexpected diagnostics: %v", diags)
 	}
 
-	if listCalls.Load() != 1 || getPolicyCalls.Load() != 0 {
-		t.Fatalf("expected exactly 1 assignment list call and 0 policy GET calls; got list=%d get=%d", listCalls.Load(), getPolicyCalls.Load())
+	if listCalls.Load() != 2 || getPolicyCalls.Load() != 0 {
+		t.Fatalf("expected 2 assignment list calls (cached read + uncached ID-change confirmation) and 0 policy GET calls; got list=%d get=%d", listCalls.Load(), getPolicyCalls.Load())
 	}
 	if d.Id() != newFullID {
 		t.Fatalf("expected self-healed policy ID %q, got %q", newFullID, d.Id())
+	}
+
+	// Steady-state read with matching ID uses 1 call and 0 policy GETs.
+	listCalls.Store(0)
+	meta.Policies.GroupPolicyCache.Invalidate(groupID)
+	if diags := res.ReadContext(ctx, d, meta); diags.HasError() {
+		t.Fatalf("steady-state Read failed: %v", diags)
+	}
+	if listCalls.Load() != 1 || getPolicyCalls.Load() != 0 {
+		t.Fatalf("expected 1 assignment list call on steady-state matching ID, got list=%d get=%d", listCalls.Load(), getPolicyCalls.Load())
 	}
 	if got := d.Get("activation_rules.0.require_approval").(bool); !got {
 		t.Fatalf("expected require_approval=true")
@@ -650,5 +661,111 @@ func TestGroupRoleManagementPolicy_SharedGroupCacheForMemberAndOwner(t *testing.
 	}
 	if got := listCalls.Load(); got != 2 {
 		t.Fatalf("expected 2 Graph calls after invalidation, got %d", got)
+	}
+}
+
+// Regression test for Astra H1, M5, L3 and Opus M4:
+// - Partial enablement config preserves omitted existing Graph rules (MFA + Justification).
+// - Missing @odata.type on expanded rules falls back cleanly without panicking.
+// - Disabled auth context clears state and ignores stale claimValue during verification.
+func TestGroupRoleManagementPolicy_PartialMergeAndMissingODataTypeFallback(t *testing.T) {
+	groupID := "77777777-1111-1111-1111-111111111111"
+	policyGUID := "88888888-2222-2222-2222-222222222222"
+	fullID := fmt.Sprintf("Group_%s_%s", groupID, policyGUID)
+
+	var fallbackGetCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/policies/roleManagementPolicyAssignments":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"value": []map[string]interface{}{
+					{
+						"id":               fullID + "_member",
+						"policyId":         fullID,
+						"roleDefinitionId": "member",
+						"scopeId":          groupID,
+						"scopeType":        "Group",
+						"policy": map[string]interface{}{
+							"id":        fullID,
+							"scopeId":   groupID,
+							"scopeType": "Group",
+							"rules": []map[string]interface{}{
+								{
+									"id":                   "Expiration_Admin_Assignment",
+									"isExpirationRequired": true,
+									"maximumDuration":      "P180D",
+								},
+							},
+						},
+					},
+				},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/policies/roleManagementPolicies/"+fullID:
+			fallbackGetCalls.Add(1)
+			rules := makeMockPolicyRulesJSON(false, "PT8H", "44444444-4444-4444-4444-444444444444", "55555555-5555-5555-5555-555555555555")
+			rules[1]["isEnabled"] = false
+			rules[1]["claimValue"] = "c1"
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":        fullID,
+				"scopeId":   groupID,
+				"scopeType": "Group",
+				"rules":     rules,
+			})
+
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	wrapper := sdk.NewResourceWrapper(GroupRoleManagementPolicyResource{})
+	res, err := wrapper.Resource()
+	if err != nil {
+		t.Fatalf("wrapping resource: %v", err)
+	}
+
+	meta := buildMockPoliciesClient(t, srv, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"group_id": groupID,
+		"role_id":  "member",
+		"activation_rules": []interface{}{
+			map[string]interface{}{
+				"required_conditional_access_authentication_context": "c1",
+			},
+		},
+	})
+	d.SetId(fullID)
+	if diags := res.ReadContext(ctx, d, meta); diags.HasError() {
+		t.Fatalf("Read failed on missing @odata.type fallback: %v", diags)
+	}
+	if fallbackGetCalls.Load() != 1 {
+		t.Fatalf("expected 1 fallback direct policy GET when @odata.type was missing, got %d", fallbackGetCalls.Load())
+	}
+	if got := d.Get("activation_rules.0.required_conditional_access_authentication_context").(string); got != "" {
+		t.Fatalf("expected disabled auth context to clear state attribute, got %q", got)
+	}
+
+	// Verify mergeEnablementRules directly for partial combinations (Astra H1).
+	existing := []string{"MultiFactorAuthentication", "Justification", "CustomFutureRule"}
+	merged := mergeEnablementRules(&existing, false, false, false, false, true, true)
+	if !stringSlicesEqualUnordered(merged, []string{"MultiFactorAuthentication", "Justification", "Ticketing", "CustomFutureRule"}) {
+		t.Fatalf("partial ticket-only merge wiped existing rules: got %v", merged)
+	}
+	mergedDisableJust := mergeEnablementRules(&existing, false, false, true, false, true, true)
+	if !stringSlicesEqualUnordered(mergedDisableJust, []string{"MultiFactorAuthentication", "Ticketing", "CustomFutureRule"}) {
+		t.Fatalf("explicit false justification merge wrong: got %v", mergedDisableJust)
+	}
+
+	if !iso8601DurationsEqual("P1D", "PT24H") {
+		t.Fatalf("expected P1D == PT24H")
+	}
+	if iso8601DurationsEqual("PT30M", "PT40M") {
+		t.Fatalf("expected PT30M != PT40M")
 	}
 }

@@ -367,3 +367,71 @@ func TestGroupMemberResource_CoalescedCacheAndAbsenceConfirmation(t *testing.T) 
 		t.Fatalf("expected 2 list calls after delete invalidated cache, got %d", got)
 	}
 }
+
+// Regression test for Opus M6: when memberOf under $select=id omits @odata.type
+// (decoding as RawDirectoryObjectImpl), groupListAdministrativeUnitIDs falls back
+// automatically to unprojected memberOf so administrative_unit_ids are never lost.
+func TestGroupResource_UntypedMemberOfFallbackPreservesAdministrativeUnits(t *testing.T) {
+	groupID := "11111111-1111-1111-1111-111111111199"
+	auID := "44444444-4444-4444-4444-444444444499"
+
+	var projectedCalls, fallbackCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/beta/groups/"+groupID:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":              groupID,
+				"displayName":     "AU Group",
+				"mailEnabled":     false,
+				"mailNickname":    "augrp",
+				"securityEnabled": true,
+				"groupTypes":      []string{},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/beta/groups/"+groupID+"/owners":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"value": []interface{}{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/beta/groups/"+groupID+"/members":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"value": []interface{}{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/beta/groups/"+groupID+"/memberOf":
+			if r.URL.Query().Get("$select") != "" {
+				projectedCalls.Add(1)
+				// Simulate missing @odata.type under $select=id.
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"value": []map[string]interface{}{{"id": auID}},
+				})
+				return
+			}
+			fallbackCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"value": []map[string]interface{}{
+					{"@odata.type": "#microsoft.graph.administrativeUnit", "id": auID},
+				},
+			})
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	res := groupResource()
+	d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"display_name":     "AU Group",
+		"security_enabled": true,
+	})
+	d.SetId("/groups/" + groupID)
+
+	meta := buildMockGroupsClient(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	if diags := res.ReadContext(ctx, d, meta); diags.HasError() {
+		t.Fatalf("Read failed: %v", diags)
+	}
+	if projectedCalls.Load() != 1 || fallbackCalls.Load() != 1 {
+		t.Fatalf("expected 1 projected call + 1 fallback call, got %d/%d", projectedCalls.Load(), fallbackCalls.Load())
+	}
+	if aus := d.Get("administrative_unit_ids").(*schema.Set).List(); len(aus) != 1 || aus[0] != auID {
+		t.Fatalf("expected administrative_unit_ids [%s], got %v", auID, aus)
+	}
+}

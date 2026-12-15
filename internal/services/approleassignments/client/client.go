@@ -4,6 +4,8 @@
 package client
 
 import (
+	"sync/atomic"
+
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/common-types/stable"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/serviceprincipals/stable/approleassignedto"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/serviceprincipals/stable/serviceprincipal"
@@ -15,6 +17,7 @@ type Client struct {
 	ServicePrincipalClient  *serviceprincipal.ServicePrincipalClient
 
 	AppRoleAssignmentCache *common.ReadCache[stable.AppRoleAssignment]
+	DisableListTop         atomic.Bool
 }
 
 func NewClient(o *common.ClientOptions) (*Client, error) {

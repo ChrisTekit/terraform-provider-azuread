@@ -10,7 +10,7 @@ import (
 	"github.com/hashicorp/terraform-provider-azuread/internal/common"
 )
 
-const defaultPIMScheduleCacheTTL = common.DefaultReadCacheTTL
+const defaultPIMScheduleCacheTTL = 2 * time.Minute
 
 // PrincipalScheduleCache aliases common.ReadCache for PIM schedule collections.
 type PrincipalScheduleCache[T any] = common.ReadCache[T]

@@ -203,3 +203,51 @@ func TestPrincipalScheduleCache_ErrorsNotCachedAndTTLExpires(t *testing.T) {
 		t.Fatalf("expected reloaded after TTL; got val=%q found=%v err=%v", val, found, err)
 	}
 }
+
+// Regression test for Astra M3 + Opus L1: when the last waiter cancels a shared
+// flight, a healthy caller arriving immediately must start a fresh flight instead
+// of joining the canceled one. Also verifies L1 (idle invalidated/failed entries evicted).
+func TestPrincipalScheduleCache_LastWaiterCancelDoesNotPoisonNextCallerAndEvictsIdle(t *testing.T) {
+	cache := NewPrincipalScheduleCache[string](1 * time.Minute)
+	fetch1Started := make(chan struct{})
+	fetch1Done := make(chan struct{})
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, _, err := cache.Get(ctx1, "p1", "s1", func(ctx context.Context) (map[string]string, error) {
+			close(fetch1Started)
+			<-ctx.Done()
+			// Hold briefly so caller 2 arrives while fetch1 goroutine is still cleaning up.
+			time.Sleep(30 * time.Millisecond)
+			close(fetch1Done)
+			return nil, ctx.Err()
+		})
+		err1Ch <- err
+	}()
+
+	<-fetch1Started
+	cancel1()
+	if err := <-err1Ch; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected caller 1 context.Canceled, got %v", err)
+	}
+
+	// Caller 2 arrives immediately with a healthy context while fetch1 is still winding down.
+	val, found, err := cache.Get(context.Background(), "p1", "s1", func(ctx context.Context) (map[string]string, error) {
+		return map[string]string{"s1": "healthy"}, nil
+	})
+	if err != nil || !found || val != "healthy" {
+		t.Fatalf("healthy caller 2 failed after caller 1 cancel: val=%q found=%v err=%v", val, found, err)
+	}
+	<-fetch1Done
+
+	// Invalidating idle entry and failing a fetch must not leak empty map entries (L1).
+	cache.Invalidate("p1")
+	_, _, _ = cache.Get(context.Background(), "p-fail", "s1", func(ctx context.Context) (map[string]string, error) {
+		return nil, errors.New("boom")
+	})
+	cache.Invalidate("never-seen")
+	if got := cache.EntryCount(); got != 0 {
+		t.Fatalf("expected 0 leaked idle entries after invalidation/failure, got %d", got)
+	}
+}

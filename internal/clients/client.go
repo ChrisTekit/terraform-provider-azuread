@@ -190,3 +190,89 @@ func (client *Client) build(ctx context.Context, o *common.ClientOptions) error 
 
 	return nil
 }
+
+// InvalidateCachesForGroupMembershipChange clears group member and PIM active
+// assignment caches when direct group membership or ownership is mutated.
+func (c *Client) InvalidateCachesForGroupMembershipChange(groupID, principalID string) {
+	if c == nil {
+		return
+	}
+	if c.Groups != nil && groupID != "" {
+		c.Groups.GroupMemberIDCache.Invalidate(groupID)
+	}
+	if c.IdentityGovernance != nil {
+		if principalID != "" {
+			c.IdentityGovernance.AssignmentScheduleCache.Invalidate(principalID)
+		} else {
+			c.IdentityGovernance.AssignmentScheduleCache.InvalidateAll()
+		}
+	}
+}
+
+// InvalidateCachesForGroupDeletion clears every cache that could hold positive
+// entries referencing the deleted group (including parent-group memberships,
+// policies, PIM schedules, app role assignments, and directory role assignments).
+func (c *Client) InvalidateCachesForGroupDeletion(groupID string) {
+	if c == nil {
+		return
+	}
+	if c.Groups != nil {
+		c.Groups.GroupMemberIDCache.InvalidateAll()
+	}
+	if c.Policies != nil && groupID != "" {
+		c.Policies.GroupPolicyCache.Invalidate(groupID)
+	}
+	if c.IdentityGovernance != nil {
+		c.IdentityGovernance.AssignmentScheduleCache.InvalidateAll()
+		c.IdentityGovernance.EligibilityScheduleCache.InvalidateAll()
+	}
+	if c.AppRoleAssignments != nil {
+		c.AppRoleAssignments.AppRoleAssignmentCache.InvalidateAll()
+	}
+	if c.DirectoryRoles != nil {
+		c.DirectoryRoles.DirectoryRoleAssignmentCache.InvalidateAll()
+	}
+}
+
+// InvalidateCachesForPrincipalDeletion clears caches affected by deleting a
+// user or service principal.
+func (c *Client) InvalidateCachesForPrincipalDeletion(principalID string) {
+	if c == nil {
+		return
+	}
+	if c.IdentityGovernance != nil {
+		if principalID != "" {
+			c.IdentityGovernance.AssignmentScheduleCache.Invalidate(principalID)
+			c.IdentityGovernance.EligibilityScheduleCache.Invalidate(principalID)
+		} else {
+			c.IdentityGovernance.AssignmentScheduleCache.InvalidateAll()
+			c.IdentityGovernance.EligibilityScheduleCache.InvalidateAll()
+		}
+	}
+	if c.Groups != nil {
+		c.Groups.GroupMemberIDCache.InvalidateAll()
+	}
+	if c.AppRoleAssignments != nil {
+		c.AppRoleAssignments.AppRoleAssignmentCache.InvalidateAll()
+	}
+	if c.DirectoryRoles != nil {
+		c.DirectoryRoles.DirectoryRoleAssignmentCache.InvalidateAll()
+	}
+}
+
+// InvalidateCachesForApplicationDeletion clears caches that may hold positive
+// references to an application's deleted service principal.
+func (c *Client) InvalidateCachesForApplicationDeletion() {
+	if c == nil {
+		return
+	}
+	if c.AppRoleAssignments != nil {
+		c.AppRoleAssignments.AppRoleAssignmentCache.InvalidateAll()
+	}
+	if c.Groups != nil {
+		c.Groups.GroupMemberIDCache.InvalidateAll()
+	}
+	if c.DirectoryRoles != nil {
+		c.DirectoryRoles.DirectoryRoleAssignmentCache.InvalidateAll()
+	}
+}

@@ -5,8 +5,10 @@ package groups
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand"
+	"net/http"
 	"strings"
 
 	"github.com/hashicorp/go-azure-helpers/lang/pointer"
@@ -17,9 +19,14 @@ import (
 	memberofBeta "github.com/hashicorp/go-azure-sdk/microsoft-graph/groups/beta/memberof"
 	ownerBeta "github.com/hashicorp/go-azure-sdk/microsoft-graph/groups/beta/owner"
 	transitivememberBeta "github.com/hashicorp/go-azure-sdk/microsoft-graph/groups/beta/transitivemember"
+	sdkclient "github.com/hashicorp/go-azure-sdk/sdk/client"
+	"github.com/hashicorp/terraform-provider-azuread/internal/common"
 )
 
-const groupDirectoryObjectPageSize int64 = 999
+const (
+	groupDirectoryObjectPageSize int64 = 999
+	groupMemberCacheMaxPages           = 3
+)
 
 func groupDefaultMailNickname() string {
 	charSet := "0123456789abcdef"
@@ -118,6 +125,52 @@ func groupListMemberIDs(ctx context.Context, client *memberBeta.MemberClient, id
 	return members, nil
 }
 
+// groupListMemberIDsBounded lists up to maxPages pages (maxPages * 999 items)
+// of group member IDs for speculative read-cache population so very large groups
+// (e.g. licensing groups with 50k+ members) never trigger unbounded paging or
+// timeout cascades. Any member outside the cached prefix falls back cleanly to
+// direct groupGetMember.
+func groupListMemberIDsBounded(ctx context.Context, client *memberBeta.MemberClient, id beta.GroupId, maxPages int) ([]string, error) {
+	options := memberBeta.ListMembersOperationOptions{
+		Select: &[]string{"id"},
+		Top:    pointer.To(groupDirectoryObjectPageSize),
+	}
+	opts := sdkclient.RequestOptions{
+		ContentType:         "application/json; charset=utf-8",
+		ExpectedStatusCodes: []int{http.StatusOK},
+		HttpMethod:          http.MethodGet,
+		OptionsObject:       options,
+		Pager:               common.NewBoundedODataNextLinkPager(maxPages),
+		Path:                fmt.Sprintf("%s/members", id.ID()),
+	}
+	req, err := client.Client.NewRequest(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := req.ExecutePaged(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var values struct {
+		Values *[]json.RawMessage `json:"value"`
+	}
+	if err := resp.Unmarshal(&values); err != nil {
+		return nil, err
+	}
+	members := make([]string, 0)
+	if values.Values != nil {
+		for _, raw := range *values.Values {
+			var obj struct {
+				Id *string `json:"id"`
+			}
+			if err := json.Unmarshal(raw, &obj); err == nil && obj.Id != nil && *obj.Id != "" {
+				members = append(members, *obj.Id)
+			}
+		}
+	}
+	return members, nil
+}
+
 func groupListTransitiveMemberIDs(ctx context.Context, client *transitivememberBeta.TransitiveMemberClient, id beta.GroupId) ([]string, error) {
 	options := transitivememberBeta.ListTransitiveMembersOperationOptions{
 		Select: &[]string{"id"},
@@ -148,11 +201,35 @@ func groupListAdministrativeUnitIDs(ctx context.Context, client *memberofBeta.Me
 		return nil, err
 	}
 	auIDs := make([]string, 0)
+	sawUntyped := false
 	if resp.Model != nil {
 		for _, obj := range *resp.Model {
-			if _, ok := obj.(beta.AdministrativeUnit); ok {
+			switch obj.(type) {
+			case beta.AdministrativeUnit:
 				if aid := pointer.From(obj.DirectoryObject().Id); aid != "" {
 					auIDs = append(auIDs, aid)
+				}
+			case beta.RawDirectoryObjectImpl:
+				// If Graph omitted @odata.type under $select=id, fall back to an
+				// unprojected listing so administrative units are never silently dropped.
+				sawUntyped = true
+			}
+		}
+	}
+	if sawUntyped {
+		fallbackResp, fallbackErr := client.ListMemberOfs(ctx, id, memberofBeta.ListMemberOfsOperationOptions{
+			Top: pointer.To(groupDirectoryObjectPageSize),
+		})
+		if fallbackErr != nil {
+			return nil, fallbackErr
+		}
+		auIDs = make([]string, 0)
+		if fallbackResp.Model != nil {
+			for _, obj := range *fallbackResp.Model {
+				if _, ok := obj.(beta.AdministrativeUnit); ok {
+					if aid := pointer.From(obj.DirectoryObject().Id); aid != "" {
+						auIDs = append(auIDs, aid)
+					}
 				}
 			}
 		}

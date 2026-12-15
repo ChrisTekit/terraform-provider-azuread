@@ -990,6 +990,12 @@ func groupResourceUpdate(ctx context.Context, d *pluginsdk.ResourceData, meta in
 		group.Visibility = nullable.Value(d.Get("visibility").(string))
 	}
 
+	if d.HasChange("dynamic_membership") {
+		rootClient := meta.(*clients.Client)
+		rootClient.InvalidateCachesForGroupMembershipChange(id.GroupId, "")
+		defer rootClient.InvalidateCachesForGroupMembershipChange(id.GroupId, "")
+	}
+
 	if _, err := client.UpdateGroup(ctx, *id, group, groupBeta.DefaultUpdateGroupOperationOptions()); err != nil {
 		return tf.ErrorDiagF(err, "Updating %s", id)
 	}
@@ -1092,9 +1098,9 @@ func groupResourceUpdate(ctx context.Context, d *pluginsdk.ResourceData, meta in
 	}
 
 	if d.HasChange("members") {
-		cache := meta.(*clients.Client).Groups.GroupMemberIDCache
-		cache.Invalidate(id.GroupId)
-		defer cache.Invalidate(id.GroupId)
+		rootClient := meta.(*clients.Client)
+		rootClient.InvalidateCachesForGroupMembershipChange(id.GroupId, "")
+		defer rootClient.InvalidateCachesForGroupMembershipChange(id.GroupId, "")
 
 		existingMembers, err := groupListMemberIDs(ctx, memberClient, *id)
 		if err != nil {
@@ -1123,6 +1129,9 @@ func groupResourceUpdate(ctx context.Context, d *pluginsdk.ResourceData, meta in
 	}
 
 	if v, ok := d.GetOk("owners"); ok && d.HasChange("owners") {
+		rootClient := meta.(*clients.Client)
+		rootClient.InvalidateCachesForGroupMembershipChange(id.GroupId, "")
+		defer rootClient.InvalidateCachesForGroupMembershipChange(id.GroupId, "")
 		existingOwners, err := groupListOwnerIDs(ctx, ownerClient, *id)
 		if err != nil {
 			return tf.ErrorDiagF(err, "Could not retrieve members for %s", id)
@@ -1359,9 +1368,9 @@ func groupResourceDelete(ctx context.Context, d *pluginsdk.ResourceData, meta in
 		return tf.ErrorDiagPathF(err, "id", "Retrieving %s", id)
 	}
 
-	memberCache := meta.(*clients.Client).Groups.GroupMemberIDCache
-	memberCache.Invalidate(id.GroupId)
-	defer memberCache.Invalidate(id.GroupId)
+	rootClient := meta.(*clients.Client)
+	rootClient.InvalidateCachesForGroupDeletion(id.GroupId)
+	defer rootClient.InvalidateCachesForGroupDeletion(id.GroupId)
 
 	if _, err = client.DeleteGroup(ctx, *id, groupBeta.DefaultDeleteGroupOperationOptions()); err != nil {
 		return tf.ErrorDiagF(err, "Deleting %s", id)

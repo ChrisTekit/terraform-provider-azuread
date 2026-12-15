@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -190,8 +191,9 @@ func finalizeExpandedGroupPolicy(ctx context.Context, metadata sdk.ResourceMetaD
 	}
 
 	policy := assignment.Policy
-	if policy == nil || policy.Rules == nil || len(*policy.Rules) == 0 {
-		// Fall back to direct expanded policy read if the nested expansion was omitted or empty.
+	if !expandedPolicyRulesComplete(policy) {
+		// Fall back to direct expanded policy read if the nested expansion was omitted, empty,
+		// or missing @odata.type discriminators for managed rules.
 		id := stable.NewPolicyRoleManagementPolicyID(parsedPolicyID.ID())
 		policyResp, err := metadata.Client.Policies.RoleManagementPolicyClient.GetRoleManagementPolicy(ctx, id, rolemanagementpolicy.GetRoleManagementPolicyOperationOptions{
 			Expand: &odata.Expand{
@@ -281,7 +283,7 @@ func policyRuleMatches(got, want stable.UnifiedRoleManagementPolicyRule) bool {
 			}
 		}
 		if w.MaximumDuration.IsSet() && w.MaximumDuration.GetOrZero() != "" {
-			if !g.MaximumDuration.IsSet() || g.MaximumDuration.GetOrZero() != w.MaximumDuration.GetOrZero() {
+			if !g.MaximumDuration.IsSet() || !iso8601DurationsEqual(g.MaximumDuration.GetOrZero(), w.MaximumDuration.GetOrZero()) {
 				return false
 			}
 		}
@@ -327,7 +329,7 @@ func policyRuleMatches(got, want stable.UnifiedRoleManagementPolicyRule) bool {
 				return false
 			}
 		}
-		if g.ClaimValue.GetOrZero() != w.ClaimValue.GetOrZero() {
+		if w.IsEnabled.GetOrZero() && g.ClaimValue.GetOrZero() != w.ClaimValue.GetOrZero() {
 			return false
 		}
 		return true
@@ -464,4 +466,88 @@ func waitForCombinationConfigurationDeletion(ctx context.Context, client *authen
 		}
 		return pointer.To(true), nil
 	})
+}
+
+func expandedPolicyRulesComplete(policy *stable.UnifiedRoleManagementPolicy) bool {
+	if policy == nil || policy.Rules == nil || len(*policy.Rules) == 0 {
+		return false
+	}
+	for _, rule := range *policy.Rules {
+		if _, isRaw := rule.(stable.RawUnifiedRoleManagementPolicyRuleImpl); isRaw {
+			return false
+		}
+	}
+	return true
+}
+
+func iso8601DurationsEqual(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if strings.EqualFold(a, b) {
+		return true
+	}
+	da, okA := parseFixedISO8601Duration(a)
+	db, okB := parseFixedISO8601Duration(b)
+	if okA && okB {
+		return da == db
+	}
+	return false
+}
+
+// parseFixedISO8601Duration parses ISO-8601 durations expressible as an exact
+// time.Duration (P[n]W[n]DT[n]H[n]M[n]S, e.g. P1D == PT24H).
+func parseFixedISO8601Duration(raw string) (time.Duration, bool) {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	if !strings.HasPrefix(s, "P") || len(s) < 2 {
+		return 0, false
+	}
+	s = s[1:]
+	var total time.Duration
+	inTime := false
+	i := 0
+	for i < len(s) {
+		if s[i] == 'T' {
+			if inTime {
+				return 0, false
+			}
+			inTime = true
+			i++
+			continue
+		}
+		start := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == start || i >= len(s) {
+			return 0, false
+		}
+		n, err := strconv.ParseInt(s[start:i], 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		unit := s[i]
+		i++
+		if !inTime {
+			switch unit {
+			case 'W':
+				total += time.Duration(n) * 7 * 24 * time.Hour
+			case 'D':
+				total += time.Duration(n) * 24 * time.Hour
+			default:
+				return 0, false
+			}
+		} else {
+			switch unit {
+			case 'H':
+				total += time.Duration(n) * time.Hour
+			case 'M':
+				total += time.Duration(n) * time.Minute
+			case 'S':
+				total += time.Duration(n) * time.Second
+			default:
+				return 0, false
+			}
+		}
+	}
+	return total, true
 }

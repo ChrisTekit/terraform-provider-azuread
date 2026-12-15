@@ -192,9 +192,9 @@ func TestDirectoryRoleAssignment_CoalescedCacheFastCreateAndFallback(t *testing.
 	if postCalls.Load() != 1 {
 		t.Fatalf("expected 1 POST, got %d", postCalls.Load())
 	}
-	// getCalls = 1 (missing check) + 2 (1 initial 404 + 1 verified 200; NO redundant post-create Read).
-	if getCalls.Load() != 3 {
-		t.Fatalf("expected 3 total direct GETs, got %d", getCalls.Load())
+	// getCalls = 1 (missing check) + 3 (1 initial 404 + 2 consecutive verified 200s; NO redundant post-create Read).
+	if getCalls.Load() != 4 {
+		t.Fatalf("expected 4 total direct GETs, got %d", getCalls.Load())
 	}
 
 	// 4. Delete invalidates cache so next Read fetches fresh list.

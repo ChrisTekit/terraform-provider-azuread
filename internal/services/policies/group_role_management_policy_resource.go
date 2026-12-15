@@ -435,7 +435,20 @@ func (r GroupRoleManagementPolicyResource) Read() sdk.ResourceFunc {
 						return fmt.Errorf("retrieving %s: expected 1 assignment, got 0", policyId.ID())
 					}
 					if !strings.EqualFold(resolved.PolicyID.ID(), policyId.ID()) {
-						metadata.SetID(resolved.PolicyID)
+						// Confirm an apparent policy ID change via an uncached lookup so a stale
+						// cached ID (e.g. from before PIM onboarding) cannot overwrite a newer ID.
+						metadata.Client.Policies.GroupPolicyCache.Invalidate(policyId.ScopeId)
+						fresh, freshExists, freshErr := fetchExpandedGroupPolicy(ctx, metadata, policyId.ScopeId, model.RoleId)
+						if freshErr != nil {
+							return fmt.Errorf("confirming policy ID change for %s: %v", policyId.ID(), freshErr)
+						}
+						if !freshExists {
+							return fmt.Errorf("retrieving %s: expected 1 assignment, got 0", policyId.ID())
+						}
+						resolved = fresh
+						if !strings.EqualFold(resolved.PolicyID.ID(), policyId.ID()) {
+							metadata.SetID(resolved.PolicyID)
+						}
 					}
 				} else {
 					resolved, err = fetchExpandedGroupPolicyByPolicyID(ctx, metadata, policyId)
@@ -521,7 +534,12 @@ func (r GroupRoleManagementPolicyResource) Read() sdk.ResourceFunc {
 						model.ActivationRules[0].ApprovalStages = []GroupRoleManagementPolicyApprovalStage{{PrimaryApprovers: primaryApprovers}}
 
 					case "AuthenticationContext_EndUser_Assignment":
-						if authCtxRule, ok := rule.(stable.UnifiedRoleManagementPolicyAuthenticationContextRule); ok && authCtxRule.ClaimValue.GetOrZero() != "" {
+						model.ActivationRules[0].RequireConditionalAccessContext = ""
+						authCtxRule, ok := rule.(stable.UnifiedRoleManagementPolicyAuthenticationContextRule)
+						if !ok {
+							return fmt.Errorf("unexpected type for AuthenticationContext_EndUser_Assignment rule: %T", rule)
+						}
+						if authCtxRule.IsEnabled.GetOrZero() && authCtxRule.ClaimValue.GetOrZero() != "" {
 							model.ActivationRules[0].RequireConditionalAccessContext = authCtxRule.ClaimValue.GetOrZero()
 						}
 
@@ -562,59 +580,107 @@ func (r GroupRoleManagementPolicyResource) Read() sdk.ResourceFunc {
 						}
 
 					case "Expiration_Admin_Eligibility":
-						model.EligibleAssignmentRules[0].ExpirationRequired = rule.(stable.UnifiedRoleManagementPolicyExpirationRule).IsExpirationRequired.GetOrZero()
-						model.EligibleAssignmentRules[0].ExpireAfter = rule.(stable.UnifiedRoleManagementPolicyExpirationRule).MaximumDuration.GetOrZero()
+						expRule, ok := rule.(stable.UnifiedRoleManagementPolicyExpirationRule)
+						if !ok {
+							return fmt.Errorf("unexpected type for Expiration_Admin_Eligibility rule: %T", rule)
+						}
+						model.EligibleAssignmentRules[0].ExpirationRequired = expRule.IsExpirationRequired.GetOrZero()
+						model.EligibleAssignmentRules[0].ExpireAfter = expRule.MaximumDuration.GetOrZero()
 
 					case "Expiration_Admin_Assignment":
-						model.ActiveAssignmentRules[0].ExpirationRequired = rule.(stable.UnifiedRoleManagementPolicyExpirationRule).IsExpirationRequired.GetOrZero()
-						model.ActiveAssignmentRules[0].ExpireAfter = rule.(stable.UnifiedRoleManagementPolicyExpirationRule).MaximumDuration.GetOrZero()
+						expRule, ok := rule.(stable.UnifiedRoleManagementPolicyExpirationRule)
+						if !ok {
+							return fmt.Errorf("unexpected type for Expiration_Admin_Assignment rule: %T", rule)
+						}
+						model.ActiveAssignmentRules[0].ExpirationRequired = expRule.IsExpirationRequired.GetOrZero()
+						model.ActiveAssignmentRules[0].ExpireAfter = expRule.MaximumDuration.GetOrZero()
 
 					case "Expiration_EndUser_Assignment":
-						model.ActivationRules[0].MaximumDuration = rule.(stable.UnifiedRoleManagementPolicyExpirationRule).MaximumDuration.GetOrZero()
+						expRule, ok := rule.(stable.UnifiedRoleManagementPolicyExpirationRule)
+						if !ok {
+							return fmt.Errorf("unexpected type for Expiration_EndUser_Assignment rule: %T", rule)
+						}
+						model.ActivationRules[0].MaximumDuration = expRule.MaximumDuration.GetOrZero()
 
 					case "Notification_Admin_Admin_Assignment":
+						notifRule, ok := rule.(stable.UnifiedRoleManagementPolicyNotificationRule)
+						if !ok {
+							return fmt.Errorf("unexpected type for Notification_Admin_Admin_Assignment rule: %T", rule)
+						}
 						model.NotificationRules[0].ActiveAssignments[0].AdminNotifications = []GroupRoleManagementPolicyNotificationSettings{
-							flattenNotificationSettings(rule.(stable.UnifiedRoleManagementPolicyNotificationRule)),
+							flattenNotificationSettings(notifRule),
 						}
 
 					case "Notification_Admin_Admin_Eligibility":
+						notifRule, ok := rule.(stable.UnifiedRoleManagementPolicyNotificationRule)
+						if !ok {
+							return fmt.Errorf("unexpected type for Notification_Admin_Admin_Eligibility rule: %T", rule)
+						}
 						model.NotificationRules[0].EligibleAssignments[0].AdminNotifications = []GroupRoleManagementPolicyNotificationSettings{
-							flattenNotificationSettings(rule.(stable.UnifiedRoleManagementPolicyNotificationRule)),
+							flattenNotificationSettings(notifRule),
 						}
 
 					case "Notification_Admin_EndUser_Assignment":
+						notifRule, ok := rule.(stable.UnifiedRoleManagementPolicyNotificationRule)
+						if !ok {
+							return fmt.Errorf("unexpected type for Notification_Admin_EndUser_Assignment rule: %T", rule)
+						}
 						model.NotificationRules[0].EligibleActivations[0].AdminNotifications = []GroupRoleManagementPolicyNotificationSettings{
-							flattenNotificationSettings(rule.(stable.UnifiedRoleManagementPolicyNotificationRule)),
+							flattenNotificationSettings(notifRule),
 						}
 
 					case "Notification_Approver_Admin_Assignment":
+						notifRule, ok := rule.(stable.UnifiedRoleManagementPolicyNotificationRule)
+						if !ok {
+							return fmt.Errorf("unexpected type for Notification_Approver_Admin_Assignment rule: %T", rule)
+						}
 						model.NotificationRules[0].ActiveAssignments[0].ApproverNotifications = []GroupRoleManagementPolicyNotificationSettings{
-							flattenNotificationSettings(rule.(stable.UnifiedRoleManagementPolicyNotificationRule)),
+							flattenNotificationSettings(notifRule),
 						}
 
 					case "Notification_Approver_Admin_Eligibility":
+						notifRule, ok := rule.(stable.UnifiedRoleManagementPolicyNotificationRule)
+						if !ok {
+							return fmt.Errorf("unexpected type for Notification_Approver_Admin_Eligibility rule: %T", rule)
+						}
 						model.NotificationRules[0].EligibleAssignments[0].ApproverNotifications = []GroupRoleManagementPolicyNotificationSettings{
-							flattenNotificationSettings(rule.(stable.UnifiedRoleManagementPolicyNotificationRule)),
+							flattenNotificationSettings(notifRule),
 						}
 
 					case "Notification_Approver_EndUser_Assignment":
+						notifRule, ok := rule.(stable.UnifiedRoleManagementPolicyNotificationRule)
+						if !ok {
+							return fmt.Errorf("unexpected type for Notification_Approver_EndUser_Assignment rule: %T", rule)
+						}
 						model.NotificationRules[0].EligibleActivations[0].ApproverNotifications = []GroupRoleManagementPolicyNotificationSettings{
-							flattenNotificationSettings(rule.(stable.UnifiedRoleManagementPolicyNotificationRule)),
+							flattenNotificationSettings(notifRule),
 						}
 
 					case "Notification_Requestor_Admin_Assignment":
+						notifRule, ok := rule.(stable.UnifiedRoleManagementPolicyNotificationRule)
+						if !ok {
+							return fmt.Errorf("unexpected type for Notification_Requestor_Admin_Assignment rule: %T", rule)
+						}
 						model.NotificationRules[0].ActiveAssignments[0].AssigneeNotifications = []GroupRoleManagementPolicyNotificationSettings{
-							flattenNotificationSettings(rule.(stable.UnifiedRoleManagementPolicyNotificationRule)),
+							flattenNotificationSettings(notifRule),
 						}
 
 					case "Notification_Requestor_Admin_Eligibility":
+						notifRule, ok := rule.(stable.UnifiedRoleManagementPolicyNotificationRule)
+						if !ok {
+							return fmt.Errorf("unexpected type for Notification_Requestor_Admin_Eligibility rule: %T", rule)
+						}
 						model.NotificationRules[0].EligibleAssignments[0].AssigneeNotifications = []GroupRoleManagementPolicyNotificationSettings{
-							flattenNotificationSettings(rule.(stable.UnifiedRoleManagementPolicyNotificationRule)),
+							flattenNotificationSettings(notifRule),
 						}
 
 					case "Notification_Requestor_EndUser_Assignment":
+						notifRule, ok := rule.(stable.UnifiedRoleManagementPolicyNotificationRule)
+						if !ok {
+							return fmt.Errorf("unexpected type for Notification_Requestor_EndUser_Assignment rule: %T", rule)
+						}
 						model.NotificationRules[0].EligibleActivations[0].AssigneeNotifications = []GroupRoleManagementPolicyNotificationSettings{
-							flattenNotificationSettings(rule.(stable.UnifiedRoleManagementPolicyNotificationRule)),
+							flattenNotificationSettings(notifRule),
 						}
 					}
 				}
@@ -760,6 +826,67 @@ func shouldApplyPolicyAttrs(d *pluginsdk.ResourceData, isCreate bool, blockPath 
 	return false
 }
 
+func attrShouldApply(d *pluginsdk.ResourceData, isCreate bool, blockPath, path string) bool {
+	if d.HasChange(path) {
+		return true
+	}
+	if isCreate {
+		if configured, available := attrConfiguredInRawConfig(d, path); available {
+			return configured
+		}
+		if blockPath != "" && d.HasChange(blockPath) {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeEnablementRules merges only the individually configured/changed enablement
+// booleans into existingRules, preserving omitted attributes and any unrecognized
+// Graph enablement tokens.
+func mergeEnablementRules(
+	existingRules *[]string,
+	applyMFA, wantMFA bool,
+	applyJustification, wantJustification bool,
+	applyTicket, wantTicket bool,
+) []string {
+	present := make(map[string]bool)
+	extra := make([]string, 0)
+	if existingRules != nil {
+		for _, tok := range *existingRules {
+			switch tok {
+			case "MultiFactorAuthentication", "Justification", "Ticketing":
+				present[tok] = true
+			default:
+				if tok != "" {
+					extra = append(extra, tok)
+				}
+			}
+		}
+	}
+	if applyMFA {
+		present["MultiFactorAuthentication"] = wantMFA
+	}
+	if applyJustification {
+		present["Justification"] = wantJustification
+	}
+	if applyTicket {
+		present["Ticketing"] = wantTicket
+	}
+	out := make([]string, 0, len(extra)+3)
+	if present["MultiFactorAuthentication"] {
+		out = append(out, "MultiFactorAuthentication")
+	}
+	if present["Justification"] {
+		out = append(out, "Justification")
+	}
+	if present["Ticketing"] {
+		out = append(out, "Ticketing")
+	}
+	out = append(out, extra...)
+	return out
+}
+
 func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.UnifiedRoleManagementPolicy, isCreate bool) (*stable.UnifiedRoleManagementPolicy, error) {
 	var model GroupRoleManagementPolicyModel
 	if err := metadata.Decode(&model); err != nil {
@@ -778,18 +905,23 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 	updatedRules := make([]stable.UnifiedRoleManagementPolicyRule, 0)
 	d := metadata.ResourceData
 
-	if len(model.EligibleAssignmentRules) > 0 && shouldApplyPolicyAttrs(d, isCreate, "eligible_assignment_rules", "eligible_assignment_rules", "eligible_assignment_rules.0.expiration_required", "eligible_assignment_rules.0.expire_after") {
+	if len(model.EligibleAssignmentRules) > 0 && shouldApplyPolicyAttrs(d, isCreate, "eligible_assignment_rules", "eligible_assignment_rules.0.expiration_required", "eligible_assignment_rules.0.expire_after") {
 		rule := stable.UnifiedRoleManagementPolicyExpirationRule{
-			Id:                   pointer.To("Expiration_Admin_Eligibility"),
-			IsExpirationRequired: nullable.Value(model.EligibleAssignmentRules[0].ExpirationRequired),
-			MaximumDuration:      nullable.NoZero(model.EligibleAssignmentRules[0].ExpireAfter),
+			Id: pointer.To("Expiration_Admin_Eligibility"),
 		}
-
-		if existingRule, ok := policyRules["Expiration_Admin_Eligibility"].(stable.UnifiedRoleManagementPolicyExpirationRule); ok {
+		existingRule, hasExisting := policyRules["Expiration_Admin_Eligibility"].(stable.UnifiedRoleManagementPolicyExpirationRule)
+		if hasExisting {
 			rule.Target = existingRule.Target
-			if model.EligibleAssignmentRules[0].ExpireAfter == "" && existingRule.MaximumDuration.IsSet() {
-				rule.MaximumDuration = existingRule.MaximumDuration
-			}
+			rule.IsExpirationRequired = existingRule.IsExpirationRequired
+			rule.MaximumDuration = existingRule.MaximumDuration
+		}
+		if attrShouldApply(d, isCreate, "eligible_assignment_rules", "eligible_assignment_rules.0.expiration_required") {
+			rule.IsExpirationRequired = nullable.Value(model.EligibleAssignmentRules[0].ExpirationRequired)
+		} else if !hasExisting {
+			rule.IsExpirationRequired = nullable.Value(model.EligibleAssignmentRules[0].ExpirationRequired)
+		}
+		if attrShouldApply(d, isCreate, "eligible_assignment_rules", "eligible_assignment_rules.0.expire_after") && model.EligibleAssignmentRules[0].ExpireAfter != "" {
+			rule.MaximumDuration = nullable.Value(model.EligibleAssignmentRules[0].ExpireAfter)
 		}
 
 		updatedRules = append(updatedRules, rule)
@@ -800,25 +932,24 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		"active_assignment_rules.0.require_justification",
 		"active_assignment_rules.0.require_ticket_info",
 	) {
-		enabledRules := make([]string, 0)
-		if model.ActiveAssignmentRules[0].RequireMultiFactorAuth {
-			enabledRules = append(enabledRules, "MultiFactorAuthentication")
-		}
-		if model.ActiveAssignmentRules[0].RequireJustification {
-			enabledRules = append(enabledRules, "Justification")
-		}
-		if model.ActiveAssignmentRules[0].RequireTicketInfo {
-			enabledRules = append(enabledRules, "Ticketing")
-		}
-
+		var existingEnabled *[]string
 		rule := stable.UnifiedRoleManagementPolicyEnablementRule{
-			Id:           pointer.To("Enablement_Admin_Assignment"),
-			EnabledRules: &enabledRules,
+			Id: pointer.To("Enablement_Admin_Assignment"),
 		}
-
 		if existingRule, ok := policyRules["Enablement_Admin_Assignment"].(stable.UnifiedRoleManagementPolicyEnablementRule); ok {
 			rule.Target = existingRule.Target
+			existingEnabled = existingRule.EnabledRules
 		}
+		enabledRules := mergeEnablementRules(
+			existingEnabled,
+			attrShouldApply(d, isCreate, "active_assignment_rules", "active_assignment_rules.0.require_multifactor_authentication"),
+			model.ActiveAssignmentRules[0].RequireMultiFactorAuth,
+			attrShouldApply(d, isCreate, "active_assignment_rules", "active_assignment_rules.0.require_justification"),
+			model.ActiveAssignmentRules[0].RequireJustification,
+			attrShouldApply(d, isCreate, "active_assignment_rules", "active_assignment_rules.0.require_ticket_info"),
+			model.ActiveAssignmentRules[0].RequireTicketInfo,
+		)
+		rule.EnabledRules = &enabledRules
 
 		updatedRules = append(updatedRules, rule)
 	}
@@ -828,16 +959,21 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		"active_assignment_rules.0.expire_after",
 	) {
 		rule := stable.UnifiedRoleManagementPolicyExpirationRule{
-			Id:                   pointer.To("Expiration_Admin_Assignment"),
-			IsExpirationRequired: nullable.Value(model.ActiveAssignmentRules[0].ExpirationRequired),
-			MaximumDuration:      nullable.NoZero(model.ActiveAssignmentRules[0].ExpireAfter),
+			Id: pointer.To("Expiration_Admin_Assignment"),
 		}
-
-		if existingRule, ok := policyRules["Expiration_Admin_Assignment"].(stable.UnifiedRoleManagementPolicyExpirationRule); ok {
+		existingRule, hasExisting := policyRules["Expiration_Admin_Assignment"].(stable.UnifiedRoleManagementPolicyExpirationRule)
+		if hasExisting {
 			rule.Target = existingRule.Target
-			if model.ActiveAssignmentRules[0].ExpireAfter == "" && existingRule.MaximumDuration.IsSet() {
-				rule.MaximumDuration = existingRule.MaximumDuration
-			}
+			rule.IsExpirationRequired = existingRule.IsExpirationRequired
+			rule.MaximumDuration = existingRule.MaximumDuration
+		}
+		if attrShouldApply(d, isCreate, "active_assignment_rules", "active_assignment_rules.0.expiration_required") {
+			rule.IsExpirationRequired = nullable.Value(model.ActiveAssignmentRules[0].ExpirationRequired)
+		} else if !hasExisting {
+			rule.IsExpirationRequired = nullable.Value(model.ActiveAssignmentRules[0].ExpirationRequired)
+		}
+		if attrShouldApply(d, isCreate, "active_assignment_rules", "active_assignment_rules.0.expire_after") && model.ActiveAssignmentRules[0].ExpireAfter != "" {
+			rule.MaximumDuration = nullable.Value(model.ActiveAssignmentRules[0].ExpireAfter)
 		}
 
 		updatedRules = append(updatedRules, rule)
@@ -925,25 +1061,24 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		"activation_rules.0.require_justification",
 		"activation_rules.0.require_ticket_info",
 	) {
-		enabledRules := make([]string, 0)
-		if model.ActivationRules[0].RequireMultiFactorAuth {
-			enabledRules = append(enabledRules, "MultiFactorAuthentication")
-		}
-		if model.ActivationRules[0].RequireJustification {
-			enabledRules = append(enabledRules, "Justification")
-		}
-		if model.ActivationRules[0].RequireTicketInfo {
-			enabledRules = append(enabledRules, "Ticketing")
-		}
-
+		var existingEnabled *[]string
 		rule := stable.UnifiedRoleManagementPolicyEnablementRule{
-			Id:           pointer.To("Enablement_EndUser_Assignment"),
-			EnabledRules: &enabledRules,
+			Id: pointer.To("Enablement_EndUser_Assignment"),
 		}
-
 		if existingRule, ok := policyRules["Enablement_EndUser_Assignment"].(stable.UnifiedRoleManagementPolicyEnablementRule); ok {
 			rule.Target = existingRule.Target
+			existingEnabled = existingRule.EnabledRules
 		}
+		enabledRules := mergeEnablementRules(
+			existingEnabled,
+			attrShouldApply(d, isCreate, "", "activation_rules.0.require_multifactor_authentication"),
+			model.ActivationRules[0].RequireMultiFactorAuth,
+			attrShouldApply(d, isCreate, "", "activation_rules.0.require_justification"),
+			model.ActivationRules[0].RequireJustification,
+			attrShouldApply(d, isCreate, "", "activation_rules.0.require_ticket_info"),
+			model.ActivationRules[0].RequireTicketInfo,
+		)
+		rule.EnabledRules = &enabledRules
 
 		updatedRules = append(updatedRules, rule)
 	}

@@ -89,6 +89,9 @@ func privilegedAccessGroupScheduleArguments() map[string]*pluginsdk.Schema {
 			Computed:         true,
 			ConflictsWith:    []string{"duration"},
 			ValidateDiagFunc: validation.ValidateDiag(validation.IsRFC3339Time),
+			DiffSuppressFunc: func(k, old, new string, d *pluginsdk.ResourceData) bool {
+				return rfc3339TimesEqual(old, new)
+			},
 		},
 
 		"duration": {
@@ -229,10 +232,21 @@ func isPendingScheduleRequestStatus(status string) bool {
 	return false
 }
 
+func isProvisionedScheduleRequestStatus(status string) bool {
+	switch status {
+	case PrivilegedAccessGroupScheduleRequestStatusProvisioned,
+		PrivilegedAccessGroupScheduleRequestStatusGranted:
+		return true
+	}
+	return false
+}
+
 func isTerminalFailureScheduleRequestStatus(status string) bool {
 	switch status {
 	case PrivilegedAccessGroupScheduleRequestStatusFailed,
-		PrivilegedAccessGroupScheduleRequestStatusDenied:
+		PrivilegedAccessGroupScheduleRequestStatusDenied,
+		PrivilegedAccessGroupScheduleRequestStatusCanceled,
+		PrivilegedAccessGroupScheduleRequestStatusRevoked:
 		return true
 	}
 	return false
@@ -263,63 +277,104 @@ func isInactiveScheduleStatus(status string) bool {
 
 var iso8601DurationRe = regexp.MustCompile(`^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$`)
 
-// parseISO8601Duration parses standard ISO8601 duration strings used by PIM
-// (e.g. "P30D", "P45D", "PT8H", "P1DT2H30M") into a Go time.Duration.
-func parseISO8601Duration(s string) (time.Duration, bool) {
+type iso8601CalendarDuration struct {
+	years   int
+	months  int
+	days    int
+	timeDur time.Duration
+}
+
+// parseISO8601CalendarDuration parses standard ISO8601 duration strings used by
+// PIM (e.g. "P1Y", "P6M", "P30D", "PT8H", "P1DT2H30M") with exact calendar
+// components. Returns ok=false on empty, zero, or unrecognized inputs (fail closed).
+func parseISO8601CalendarDuration(s string) (iso8601CalendarDuration, bool) {
+	s = strings.ToUpper(strings.TrimSpace(s))
 	if s == "" || s == "P" || s == "PT" {
-		return 0, false
+		return iso8601CalendarDuration{}, false
 	}
 	m := iso8601DurationRe.FindStringSubmatch(s)
 	if m == nil {
-		return 0, false
+		return iso8601CalendarDuration{}, false
 	}
-	parsePart := func(idx int) int64 {
+	parsePart := func(idx int) (int64, bool) {
 		if m[idx] == "" {
-			return 0
+			return 0, true
 		}
-		v, _ := strconv.ParseInt(m[idx], 10, 64)
-		return v
+		v, err := strconv.ParseInt(m[idx], 10, 64)
+		if err != nil || v < 0 {
+			return 0, false
+		}
+		return v, true
 	}
-	years := parsePart(1)
-	months := parsePart(2)
-	weeks := parsePart(3)
-	days := parsePart(4)
-	hours := parsePart(5)
-	minutes := parsePart(6)
-	seconds := parsePart(7)
-
-	// Calendar years/months vary slightly in length; reject approximate comparison
-	// when months or years are specified by falling back cleanly only for exact units.
-	if years > 0 || months > 0 {
-		totalDays := years*365 + months*30 + weeks*7 + days
-		return time.Duration(totalDays)*24*time.Hour + time.Duration(hours)*time.Hour + time.Duration(minutes)*time.Minute + time.Duration(seconds)*time.Second, true
+	years, ok1 := parsePart(1)
+	months, ok2 := parsePart(2)
+	weeks, ok3 := parsePart(3)
+	days, ok4 := parsePart(4)
+	hours, ok5 := parsePart(5)
+	minutes, ok6 := parsePart(6)
+	seconds, ok7 := parsePart(7)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 {
+		return iso8601CalendarDuration{}, false
 	}
+	totalDays := int(weeks*7 + days)
+	timeDur := time.Duration(hours)*time.Hour + time.Duration(minutes)*time.Minute + time.Duration(seconds)*time.Second
+	if years == 0 && months == 0 && totalDays == 0 && timeDur == 0 {
+		return iso8601CalendarDuration{}, false
+	}
+	return iso8601CalendarDuration{
+		years:   int(years),
+		months:  int(months),
+		days:    totalDays,
+		timeDur: timeDur,
+	}, true
+}
 
-	totalDays := weeks*7 + days
-	return time.Duration(totalDays)*24*time.Hour + time.Duration(hours)*time.Hour + time.Duration(minutes)*time.Minute + time.Duration(seconds)*time.Second, true
+func iso8601ScheduleDurationsEqual(a, b string) bool {
+	if strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b)) {
+		return true
+	}
+	da, okA := parseISO8601CalendarDuration(a)
+	db, okB := parseISO8601CalendarDuration(b)
+	if !okA || !okB {
+		return false
+	}
+	if da.years != db.years || da.months != db.months {
+		return false
+	}
+	return time.Duration(da.days)*24*time.Hour+da.timeDur == time.Duration(db.days)*24*time.Hour+db.timeDur
 }
 
 func durationMatchesScheduleSpan(durationStr string, startStr, endStr string) bool {
-	wantDur, ok := parseISO8601Duration(durationStr)
-	if !ok || wantDur <= 0 {
-		return endStr != ""
-	}
-	endTime, okEnd := parseGraphTimestamp(endStr)
-	if !okEnd {
+	want, ok := parseISO8601CalendarDuration(durationStr)
+	if !ok {
 		return false
 	}
 	startTime, okStart := parseGraphTimestamp(startStr)
-	if !okStart {
-		startTime = time.Now().UTC()
+	endTime, okEnd := parseGraphTimestamp(endStr)
+	if !okStart || !okEnd {
+		return false
 	}
-	actualSpan := endTime.Sub(startTime)
-	diff := time.Duration(math.Abs(float64(actualSpan - wantDur)))
-	// Allow 15 minutes tolerance for Graph activation/clock normalization (and 3 days for P*M/P*Y calendar variance).
-	tolerance := 15 * time.Minute
-	if strings.Contains(durationStr, "Y") || (strings.Contains(durationStr, "M") && !strings.Contains(strings.Split(durationStr, "T")[0], "D") && strings.Index(durationStr, "M") < strings.Index(durationStr+"T", "T")) {
-		tolerance = 72 * time.Hour
+	expectedEnd := startTime.AddDate(want.years, want.months, want.days).Add(want.timeDur)
+	diff := endTime.Sub(expectedEnd)
+	if diff < 0 {
+		diff = -diff
+	}
+	tolerance := 2 * time.Minute
+	if want.years > 0 || want.months > 0 {
+		tolerance = 24 * time.Hour
 	}
 	return diff <= tolerance
+}
+
+func isScheduleExpired(scheduleInfo *stable.RequestSchedule, now time.Time) bool {
+	if scheduleInfo == nil || scheduleInfo.Expiration == nil || scheduleInfo.Expiration.Type == nil {
+		return false
+	}
+	if *scheduleInfo.Expiration.Type != stable.ExpirationPatternType_AfterDateTime {
+		return false
+	}
+	endTime, ok := parseGraphTimestamp(scheduleInfo.Expiration.EndDateTime.GetOrZero())
+	return ok && !endTime.After(now)
 }
 
 // scheduleMatchesModel confirms that the retrieved schedule reflects the intended
@@ -356,7 +411,7 @@ func scheduleMatchesModel(scheduleInfo *stable.RequestSchedule, groupId, princip
 
 	case model.Duration != "":
 		if *exp.Type == stable.ExpirationPatternType_AfterDuration {
-			return exp.Duration.GetOrZero() == model.Duration
+			return iso8601ScheduleDurationsEqual(exp.Duration.GetOrZero(), model.Duration)
 		}
 		if *exp.Type == stable.ExpirationPatternType_AfterDateTime {
 			return durationMatchesScheduleSpan(model.Duration, scheduleInfo.StartDateTime.GetOrZero(), exp.EndDateTime.GetOrZero())

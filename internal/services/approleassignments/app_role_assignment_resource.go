@@ -22,6 +22,7 @@ import (
 	"github.com/hashicorp/go-azure-sdk/sdk/odata"
 	"github.com/hashicorp/terraform-provider-azuread/internal/clients"
 	"github.com/hashicorp/terraform-provider-azuread/internal/common"
+	"github.com/hashicorp/terraform-provider-azuread/internal/helpers/consistency"
 	"github.com/hashicorp/terraform-provider-azuread/internal/helpers/tf"
 	"github.com/hashicorp/terraform-provider-azuread/internal/helpers/tf/pluginsdk"
 	"github.com/hashicorp/terraform-provider-azuread/internal/helpers/tf/validation"
@@ -173,8 +174,7 @@ func appRoleAssignmentResourceCreate(ctx context.Context, d *pluginsdk.ResourceD
 	cache.Invalidate(resourceId)
 
 	// Reuse the POST response directly when all state fields are present, avoiding a redundant GET.
-	if appRoleAssignment.AppRoleId != nil &&
-		appRoleAssignment.PrincipalId.GetOrZero() != "" &&
+	if appRoleAssignmentModelComplete(appRoleAssignment) &&
 		appRoleAssignment.PrincipalDisplayName.IsSet() &&
 		appRoleAssignment.PrincipalType.IsSet() &&
 		appRoleAssignment.ResourceDisplayName.IsSet() {
@@ -182,12 +182,41 @@ func appRoleAssignmentResourceCreate(ctx context.Context, d *pluginsdk.ResourceD
 		return nil
 	}
 
-	return appRoleAssignmentResourceReadDirect(ctx, d, meta, id)
+	// Otherwise wait for the created assignment to become readable without ever
+	// clearing the newly created d.Id() on transient replication 404s.
+	var verified *stable.AppRoleAssignment
+	if err := consistency.WaitUntil(ctx, 500*time.Millisecond, 5*time.Second, func(ctx context.Context) (*bool, error) {
+		getResp, getErr := client.GetAppRoleAssignedTo(ctx, id, approleassignedto.DefaultGetAppRoleAssignedToOperationOptions())
+		if getErr != nil {
+			if response.WasNotFound(getResp.HttpResponse) {
+				return pointer.To(false), nil
+			}
+			return nil, getErr
+		}
+		if !appRoleAssignmentModelComplete(getResp.Model) {
+			return pointer.To(false), nil
+		}
+		verified = getResp.Model
+		return pointer.To(true), nil
+	}); err != nil {
+		return tf.ErrorDiagF(err, "Waiting for newly created %s to become readable", id)
+	}
+
+	setAppRoleAssignmentState(d, verified)
+	return nil
+}
+
+func appRoleAssignmentModelComplete(a *stable.AppRoleAssignment) bool {
+	return a != nil &&
+		a.AppRoleId != nil && *a.AppRoleId != "" &&
+		a.PrincipalId.GetOrZero() != "" &&
+		a.ResourceId.GetOrZero() != ""
 }
 
 func appRoleAssignmentResourceRead(ctx context.Context, d *pluginsdk.ResourceData, meta interface{}) pluginsdk.Diagnostics {
-	client := meta.(*clients.Client).AppRoleAssignments.AppRoleAssignedToClient
-	cache := meta.(*clients.Client).AppRoleAssignments.AppRoleAssignmentCache
+	arClient := meta.(*clients.Client).AppRoleAssignments
+	client := arClient.AppRoleAssignedToClient
+	cache := arClient.AppRoleAssignmentCache
 
 	id, err := stable.ParseServicePrincipalIdAppRoleAssignedToID(d.Id())
 	if err != nil {
@@ -196,14 +225,14 @@ func appRoleAssignmentResourceRead(ctx context.Context, d *pluginsdk.ResourceDat
 
 	if cache != nil {
 		if cached, ok, cacheErr := cache.Get(ctx, id.ServicePrincipalId, id.AppRoleAssignmentId, func(ctx context.Context) (map[string]stable.AppRoleAssignment, error) {
-			return listAppRoleAssignedToBounded(ctx, client, stable.NewServicePrincipalID(id.ServicePrincipalId), appRoleAssignedToMaxPages)
-		}); cacheErr == nil && ok {
+			return listAppRoleAssignedToBounded(ctx, client, &arClient.DisableListTop, stable.NewServicePrincipalID(id.ServicePrincipalId), appRoleAssignedToMaxPages)
+		}); cacheErr == nil && ok && appRoleAssignmentModelComplete(&cached) {
 			setAppRoleAssignmentState(d, &cached)
 			return nil
 		}
 	}
 
-	// Fall back on cache miss, truncated mega-collection, or listing error.
+	// Fall back on cache miss, incomplete cached item, truncated mega-collection, or listing error.
 	// Unexpected absence is always confirmed directly before removing from state.
 	return appRoleAssignmentResourceReadDirect(ctx, d, meta, *id)
 }
@@ -239,32 +268,45 @@ func setAppRoleAssignmentState(d *pluginsdk.ResourceData, appRoleAssignment *sta
 	tf.Set(d, "resource_object_id", appRoleAssignment.ResourceId.GetOrZero())
 }
 
-func listAppRoleAssignedToBounded(ctx context.Context, client *approleassignedto.AppRoleAssignedToClient, spID stable.ServicePrincipalId, maxPages int) (map[string]stable.AppRoleAssignment, error) {
-	options := approleassignedto.ListAppRoleAssignedTosOperationOptions{
-		Select: &[]string{
-			"id",
-			"appRoleId",
-			"principalDisplayName",
-			"principalId",
-			"principalType",
-			"resourceDisplayName",
-			"resourceId",
-		},
-		Top: pointer.To(appRoleAssignedToPageSize),
+func listAppRoleAssignedToBounded(ctx context.Context, client *approleassignedto.AppRoleAssignedToClient, disableTop interface{ Load() bool; Store(bool) }, spID stable.ServicePrincipalId, maxPages int) (map[string]stable.AppRoleAssignment, error) {
+	run := func(useTop bool) (*sdkclient.Response, error) {
+		options := approleassignedto.ListAppRoleAssignedTosOperationOptions{
+			Select: &[]string{
+				"id",
+				"appRoleId",
+				"principalDisplayName",
+				"principalId",
+				"principalType",
+				"resourceDisplayName",
+				"resourceId",
+			},
+		}
+		if useTop {
+			options.Top = pointer.To(appRoleAssignedToPageSize)
+		}
+		opts := sdkclient.RequestOptions{
+			ContentType:         "application/json; charset=utf-8",
+			ExpectedStatusCodes: []int{http.StatusOK},
+			HttpMethod:          http.MethodGet,
+			OptionsObject:       options,
+			Pager:               common.NewBoundedODataNextLinkPager(maxPages),
+			Path:                fmt.Sprintf("%s/appRoleAssignedTo", spID.ID()),
+		}
+		req, err := client.Client.NewRequest(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		return req.ExecutePaged(ctx)
 	}
-	opts := sdkclient.RequestOptions{
-		ContentType:         "application/json; charset=utf-8",
-		ExpectedStatusCodes: []int{http.StatusOK},
-		HttpMethod:          http.MethodGet,
-		OptionsObject:       options,
-		Pager:               common.NewBoundedODataNextLinkPager(maxPages),
-		Path:                fmt.Sprintf("%s/appRoleAssignedTo", spID.ID()),
+
+	useTop := disableTop == nil || !disableTop.Load()
+	resp, err := run(useTop)
+	if err != nil && useTop && resp != nil && response.WasBadRequest(resp.Response) {
+		if disableTop != nil {
+			disableTop.Store(true)
+		}
+		resp, err = run(false)
 	}
-	req, err := client.Client.NewRequest(ctx, opts)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := req.ExecutePaged(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +319,7 @@ func listAppRoleAssignedToBounded(ctx context.Context, client *approleassignedto
 	out := make(map[string]stable.AppRoleAssignment)
 	if values.Values != nil {
 		for _, item := range *values.Values {
-			if id := pointer.From(item.Id); id != "" {
+			if id := pointer.From(item.Id); id != "" && appRoleAssignmentModelComplete(&item) {
 				out[id] = item
 			}
 		}

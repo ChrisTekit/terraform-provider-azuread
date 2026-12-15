@@ -71,8 +71,9 @@ func groupMemberResourceCreate(ctx context.Context, d *pluginsdk.ResourceData, m
 	tf.LockByName(groupResourceName, id.GroupId)
 	defer tf.UnlockByName(groupResourceName, id.GroupId)
 
-	cache.Invalidate(id.GroupId)
-	defer cache.Invalidate(id.GroupId)
+	rootClient := meta.(*clients.Client)
+	rootClient.InvalidateCachesForGroupMembershipChange(id.GroupId, id.DirectoryObjectId)
+	defer rootClient.InvalidateCachesForGroupMembershipChange(id.GroupId, id.DirectoryObjectId)
 
 	if resp, err := client.GetGroup(ctx, groupId, groupBeta.DefaultGetGroupOperationOptions()); err != nil {
 		if response.WasNotFound(resp.HttpResponse) {
@@ -105,7 +106,22 @@ func groupMemberResourceCreate(ctx context.Context, d *pluginsdk.ResourceData, m
 	d.SetId(resourceId.String())
 	cache.Invalidate(id.GroupId)
 
-	return groupMemberResourceRead(ctx, d, meta, false)
+	// Verify membership visibility directly with retry rather than falling into
+	// ordinary refresh (which would clear d.Id() on a transient empty listing).
+	if err := consistency.WaitUntilConsecutive(ctx, 500*time.Millisecond, 5*time.Second, 2, func(ctx context.Context) (*bool, error) {
+		member, getErr := groupGetMember(ctx, memberClient, id)
+		if getErr != nil {
+			return nil, getErr
+		}
+		return pointer.To(member != nil), nil
+	}); err != nil {
+		return tf.ErrorDiagF(err, "Waiting for %s to become visible", id)
+	}
+
+	tf.Set(d, "group_object_id", id.GroupId)
+	tf.Set(d, "member_object_id", id.DirectoryObjectId)
+
+	return nil
 }
 
 func groupMemberResourceReadContext(ctx context.Context, d *pluginsdk.ResourceData, meta interface{}) pluginsdk.Diagnostics {
@@ -126,7 +142,7 @@ func groupMemberResourceRead(ctx context.Context, d *pluginsdk.ResourceData, met
 	found := false
 	if useCache && cache != nil {
 		if _, ok, err := cache.Get(ctx, id.GroupId, id.DirectoryObjectId, func(ctx context.Context) (map[string]struct{}, error) {
-			ids, listErr := groupListMemberIDs(ctx, client, groupId)
+			ids, listErr := groupListMemberIDsBounded(ctx, client, groupId, groupMemberCacheMaxPages)
 			if listErr != nil {
 				return nil, listErr
 			}
@@ -161,7 +177,6 @@ func groupMemberResourceRead(ctx context.Context, d *pluginsdk.ResourceData, met
 
 func groupMemberResourceDelete(ctx context.Context, d *pluginsdk.ResourceData, meta interface{}) pluginsdk.Diagnostics {
 	client := meta.(*clients.Client).Groups.GroupMemberClientBeta
-	cache := meta.(*clients.Client).Groups.GroupMemberIDCache
 
 	resourceId, err := parse.GroupMemberID(d.Id())
 	if err != nil {
@@ -172,15 +187,16 @@ func groupMemberResourceDelete(ctx context.Context, d *pluginsdk.ResourceData, m
 	tf.LockByName(groupResourceName, id.GroupId)
 	defer tf.UnlockByName(groupResourceName, id.GroupId)
 
-	cache.Invalidate(id.GroupId)
-	defer cache.Invalidate(id.GroupId)
+	rootClient := meta.(*clients.Client)
+	rootClient.InvalidateCachesForGroupMembershipChange(id.GroupId, id.DirectoryObjectId)
+	defer rootClient.InvalidateCachesForGroupMembershipChange(id.GroupId, id.DirectoryObjectId)
 
 	if _, err := client.RemoveMemberRef(ctx, id, memberBeta.DefaultRemoveMemberRefOperationOptions()); err != nil {
 		return tf.ErrorDiagF(err, "Removing %s", id)
 	}
 
-	// Wait for membership link to be deleted
-	if err := consistency.WaitUntil(ctx, 500*time.Millisecond, 5*time.Second, func(ctx context.Context) (*bool, error) {
+	// Wait for membership link to be deleted (2 consecutive absence confirmations).
+	if err := consistency.WaitUntilConsecutive(ctx, 500*time.Millisecond, 5*time.Second, 2, func(ctx context.Context) (*bool, error) {
 		if member, err := groupGetMember(ctx, client, id); err != nil {
 			return nil, err
 		} else if member == nil {

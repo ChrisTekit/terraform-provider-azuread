@@ -1016,3 +1016,121 @@ func TestPrivilegedAccessGroupEligibilitySchedule_LifecycleAndCacheIsolation(t *
 		t.Fatalf("delete failed: %v", diags)
 	}
 }
+
+// Regression test for Astra H2, H3, M4 and Opus M2, M4:
+// - Async Denied metadata-only update must fail even though the unchanged schedule already matches.
+// - adminRemove 404 while schedule remains active must fail instead of returning success.
+// - Principal listing failure falls back cleanly to direct schedule GET.
+// - Duration matching fails closed on malformed durations, rejects PT30M->PT40M stale span, and equates P1D==PT24H.
+func TestPrivilegedAccessGroupAssignmentSchedule_HardeningRegressions(t *testing.T) {
+	groupID := makeUUID(151, 1)
+	principalID := makeUUID(152, 1)
+	schedGUID := makeUUID(153, 1)
+	fullID := fmt.Sprintf("%s_member_%s", groupID, schedGUID)
+	reqID := makeUUID(154, 1)
+
+	var mode atomic.Int32 // 1=asyncDeniedUpdate, 2=remove404Active, 3=listErrFallback
+	var directGetCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests":
+			if mode.Load() == 2 {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":               reqID,
+				"action":           "adminUpdate",
+				"accessId":         "member",
+				"groupId":          groupID,
+				"principalId":      principalID,
+				"targetScheduleId": fullID,
+				"status":           PrivilegedAccessGroupScheduleRequestStatusPendingProvisioning,
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/"+reqID:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":               reqID,
+				"targetScheduleId": fullID,
+				"status":           PrivilegedAccessGroupScheduleRequestStatusDenied,
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules":
+			w.WriteHeader(http.StatusBadRequest)
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules/"+fullID:
+			directGetCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":          fullID,
+				"groupId":     groupID,
+				"principalId": principalID,
+				"accessId":    "member",
+				"status":      "Provisioned",
+				"scheduleInfo": map[string]interface{}{
+					"startDateTime": "2026-12-15T00:00:00Z",
+					"expiration":    map[string]interface{}{"type": "noExpiration"},
+				},
+			})
+
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	wrapper := sdk.NewResourceWrapper(PrivilegedAccessGroupAssignmentScheduleResource{})
+	res, err := wrapper.Resource()
+	if err != nil {
+		t.Fatalf("wrapping resource: %v", err)
+	}
+	meta := buildMockIGClient(t, srv, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Astra H2: async Denied justification-only update on an already-matching permanent schedule MUST fail.
+	mode.Store(1)
+	dUpdate := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"group_id":             groupID,
+		"principal_id":         principalID,
+		"assignment_type":      "member",
+		"permanent_assignment": true,
+		"justification":        "New rejected justification",
+	})
+	dUpdate.SetId(fullID)
+	if diags := res.UpdateContext(ctx, dUpdate, meta); !diags.HasError() {
+		t.Fatalf("expected Update to fail when PendingProvisioning request transitions to Denied")
+	}
+
+	// 2. Astra H3: adminRemove returning 404 while schedule GET is still active MUST fail.
+	mode.Store(2)
+	if diags := res.DeleteContext(ctx, dUpdate, meta); !diags.HasError() {
+		t.Fatalf("expected Delete to fail when adminRemove returned 404 while schedule stayed active")
+	}
+
+	// 3. Opus M2: principal listing 400 falls back cleanly to direct schedule GET.
+	mode.Store(3)
+	directGetCalls.Store(0)
+	if diags := res.ReadContext(ctx, dUpdate, meta); diags.HasError() {
+		t.Fatalf("expected Read to fall back cleanly to direct GET on listing error, got: %v", diags)
+	}
+	if directGetCalls.Load() != 1 {
+		t.Fatalf("expected 1 direct fallback GET, got %d", directGetCalls.Load())
+	}
+
+	// 4. Astra M4 + Opus M4: duration verification unit checks.
+	if durationMatchesScheduleSpan("INVALID", "2026-12-15T00:00:00Z", "2026-12-15T01:00:00Z") {
+		t.Fatalf("expected malformed duration to fail closed")
+	}
+	if durationMatchesScheduleSpan("PT40M", "2026-12-15T00:00:00Z", "2026-12-15T00:30:00Z") {
+		t.Fatalf("expected PT40M to reject stale PT30M schedule span")
+	}
+	if !durationMatchesScheduleSpan("PT40M", "2026-12-15T00:00:00Z", "2026-12-15T00:40:00Z") {
+		t.Fatalf("expected PT40M to accept exact 40m span")
+	}
+	if !iso8601ScheduleDurationsEqual("P1D", "PT24H") {
+		t.Fatalf("expected P1D == PT24H")
+	}
+}

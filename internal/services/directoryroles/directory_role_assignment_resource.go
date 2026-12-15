@@ -145,9 +145,10 @@ func directoryRoleAssignmentResourceCreate(ctx context.Context, d *pluginsdk.Res
 	d.SetId(id.ID())
 	cache.Invalidate(directoryRoleAssignmentCacheScope)
 
-	// Verify the role assignment is readable and reuse the verified model directly.
+	// Verify the role assignment is consistently readable (2 consecutive matches)
+	// with matching principal and role before reusing the verified model directly.
 	var verified *stable.UnifiedRoleAssignment
-	if err := consistency.WaitUntil(ctx, 500*time.Millisecond, 5*time.Second, func(ctx context.Context) (*bool, error) {
+	if err := consistency.WaitUntilConsecutive(ctx, 500*time.Millisecond, 5*time.Second, 2, func(ctx context.Context) (*bool, error) {
 		getResp, getErr := client.GetDirectoryRoleAssignment(ctx, id, directoryroleassignment.DefaultGetDirectoryRoleAssignmentOperationOptions())
 		if getErr != nil {
 			if response.WasNotFound(getResp.HttpResponse) {
@@ -155,7 +156,9 @@ func directoryRoleAssignmentResourceCreate(ctx context.Context, d *pluginsdk.Res
 			}
 			return nil, fmt.Errorf("retrieving role assignment: %v", getErr)
 		}
-		if getResp.Model == nil {
+		if !directoryRoleAssignmentModelComplete(getResp.Model) ||
+			!strings.EqualFold(getResp.Model.PrincipalId.GetOrZero(), principalId) ||
+			!strings.EqualFold(getResp.Model.RoleDefinitionId.GetOrZero(), roleId) {
 			return pointer.To(false), nil
 		}
 		verified = getResp.Model
@@ -166,6 +169,12 @@ func directoryRoleAssignmentResourceCreate(ctx context.Context, d *pluginsdk.Res
 
 	setDirectoryRoleAssignmentState(d, verified)
 	return nil
+}
+
+func directoryRoleAssignmentModelComplete(a *stable.UnifiedRoleAssignment) bool {
+	return a != nil &&
+		a.PrincipalId.GetOrZero() != "" &&
+		a.RoleDefinitionId.GetOrZero() != ""
 }
 
 func directoryRoleAssignmentResourceRead(ctx context.Context, d *pluginsdk.ResourceData, meta interface{}) pluginsdk.Diagnostics {
@@ -180,7 +189,7 @@ func directoryRoleAssignmentResourceRead(ctx context.Context, d *pluginsdk.Resou
 	if cache != nil {
 		if cached, ok, cacheErr := cache.Get(ctx, directoryRoleAssignmentCacheScope, id.UnifiedRoleAssignmentId, func(ctx context.Context) (map[string]stable.UnifiedRoleAssignment, error) {
 			return listDirectoryRoleAssignmentsBounded(ctx, client, directoryRoleAssignmentMaxPages)
-		}); cacheErr == nil && ok {
+		}); cacheErr == nil && ok && directoryRoleAssignmentModelComplete(&cached) {
 			setDirectoryRoleAssignmentState(d, &cached)
 			return nil
 		}
@@ -249,7 +258,7 @@ func listDirectoryRoleAssignmentsBounded(ctx context.Context, client *directoryr
 	out := make(map[string]stable.UnifiedRoleAssignment)
 	if values.Values != nil {
 		for _, item := range *values.Values {
-			if id := pointer.From(item.Id); id != "" {
+			if id := pointer.From(item.Id); id != "" && directoryRoleAssignmentModelComplete(&item) {
 				out[id] = item
 			}
 		}

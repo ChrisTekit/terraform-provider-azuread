@@ -6,11 +6,13 @@ package common
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -431,5 +433,85 @@ func TestThrottlingTransport_ReauthorizesOn429AndDoesNotRecoverOn500(t *testing.
 	}
 	if tr.BucketLimit("pim_group_schedules") != 2 {
 		t.Fatalf("HTTP 500 must not advance AIMD recovery; got limit %d", tr.BucketLimit("pim_group_schedules"))
+	}
+}
+
+type trackingCloser struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (c *trackingCloser) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+// Regression test for Astra M7, Opus M5, Astra L2:
+// - Separate buckets prevent a 300s Retry-After on applications from stalling users.
+// - HTTP 503 does not impose a bucket-wide cooldown.
+// - Canceled request before dispatch closes its request body.
+func TestThrottlingTransport_BucketIsolationCappedCooldownAndBodyClose(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1.0/applications/app1/owners":
+			w.Header().Set("Retry-After", "300")
+			w.WriteHeader(http.StatusTooManyRequests)
+		case "/v1.0/groups/g1":
+			w.Header().Set("Retry-After", "120")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	tr := NewThrottlingTransport(srv.Client().Transport, ThrottlingTransportOptions{
+		MaxConcurrency: 4,
+		MinConcurrency: 1,
+		MaxBackoff:     5 * time.Second,
+		MaxJitter:      0,
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			return ctx.Err()
+		},
+	})
+
+	reqApp, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1.0/applications/app1/owners", io.NopCloser(strings.NewReader("body")))
+	reqApp.GetBody = nil
+	respApp, err := tr.RoundTrip(reqApp)
+	if err != nil {
+		t.Fatalf("app req failed: %v", err)
+	}
+	respApp.Body.Close()
+
+	reqUser, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/v1.0/users/u1", nil)
+	respUser, err := tr.RoundTrip(reqUser)
+	if err != nil || respUser.StatusCode != http.StatusOK {
+		t.Fatalf("users bucket stalled by applications 429: resp=%v err=%v", respUser, err)
+	}
+	respUser.Body.Close()
+
+	if rem := tr.bucket("applications").remainingCooldown(time.Now()); rem > 6*time.Second {
+		t.Fatalf("expected shared cooldown capped at MaxBackoff (5s), got %v", rem)
+	}
+
+	req503, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/v1.0/groups/g1", nil)
+	resp503, err := tr.RoundTrip(req503)
+	if err != nil || resp503.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 passthrough, got resp=%v err=%v", resp503, err)
+	}
+	resp503.Body.Close()
+	if rem := tr.bucket("groups").remainingCooldown(time.Now()); rem > 0 {
+		t.Fatalf("expected 503 not to set bucket-wide cooldown, got %v", rem)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	body := &trackingCloser{Reader: strings.NewReader("payload")}
+	reqCanceled, _ := http.NewRequestWithContext(canceledCtx, http.MethodPost, srv.URL+"/v1.0/applications/app1/owners", body)
+	if _, err := tr.RoundTrip(reqCanceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if !body.closed.Load() {
+		t.Fatalf("expected unowned req.Body to be closed on early exit before dispatch")
 	}
 }
