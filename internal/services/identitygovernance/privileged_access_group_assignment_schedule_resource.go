@@ -21,6 +21,13 @@ import (
 	"github.com/hashicorp/terraform-provider-azuread/internal/services/identitygovernance/parse"
 )
 
+type assignmentScheduleHandoffKey struct{}
+
+type assignmentScheduleHandoff struct {
+	Schedule *stable.PrivilegedAccessGroupAssignmentSchedule
+	Request  *stable.PrivilegedAccessGroupAssignmentScheduleRequest
+}
+
 var _ sdk.ResourceWithUpdate = PrivilegedAccessGroupAssignmentScheduleResource{}
 
 type PrivilegedAccessGroupAssignmentScheduleResource struct{}
@@ -51,11 +58,15 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Create() sdk.ResourceFu
 		Func: func(ctx context.Context, metadata sdk.ResourceMetaData) error {
 			client := metadata.Client.IdentityGovernance.PrivilegedAccessGroupAssignmentScheduleRequestClient
 			scheduleClient := metadata.Client.IdentityGovernance.PrivilegedAccessGroupAssignmentScheduleClient
+			cache := metadata.Client.IdentityGovernance.AssignmentScheduleCache
 
 			var model PrivilegedAccessGroupScheduleModel
 			if err := metadata.Decode(&model); err != nil {
 				return fmt.Errorf("decoding: %+v", err)
 			}
+
+			cache.Invalidate(model.PrincipalId)
+			defer cache.Invalidate(model.PrincipalId)
 
 			schedule, err := buildScheduleRequest(&model, &metadata)
 			if err != nil {
@@ -91,8 +102,8 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Create() sdk.ResourceFu
 				return fmt.Errorf("creating assignment schedule request: ID returned for request is nil/empty")
 			}
 
-			if pointer.From(request.Status) == PrivilegedAccessGroupScheduleRequestStatusFailed {
-				return fmt.Errorf("creating assignment schedule request: request is in a failed state")
+			if isTerminalFailureScheduleRequestStatus(pointer.From(request.Status)) {
+				return fmt.Errorf("creating assignment schedule request: request is in a terminal failure state (%s)", pointer.From(request.Status))
 			}
 
 			resourceId, err := parse.ParsePrivilegedAccessGroupScheduleID(request.TargetScheduleId.GetOrZero())
@@ -102,19 +113,41 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Create() sdk.ResourceFu
 
 			metadata.SetID(resourceId)
 
+			// If the request is waiting on approval, the target schedule will not exist yet.
+			if isApprovalPendingScheduleRequestStatus(pointer.From(request.Status)) {
+				metadata.SetOperationValue(assignmentScheduleHandoffKey{}, &assignmentScheduleHandoff{
+					Request: request,
+				})
+				return nil
+			}
+
+			expirationConfigured := isExpirationConfigured(&model, &metadata)
 			id := stable.NewIdentityGovernancePrivilegedAccessGroupAssignmentScheduleID(resourceId.ID())
-			if err = consistency.WaitForUpdate(ctx, func(ctx context.Context) (*bool, error) {
-				resp, err := scheduleClient.GetPrivilegedAccessGroupAssignmentSchedule(ctx, id, privilegedaccessgroupassignmentschedule.DefaultGetPrivilegedAccessGroupAssignmentScheduleOperationOptions())
+			var verifiedSchedule *stable.PrivilegedAccessGroupAssignmentSchedule
+			if err = consistency.WaitUntil(ctx, schedulePollInitialDelay, schedulePollMaxDelay, func(ctx context.Context) (*bool, error) {
+				getResp, err := scheduleClient.GetPrivilegedAccessGroupAssignmentSchedule(ctx, id, privilegedaccessgroupassignmentschedule.DefaultGetPrivilegedAccessGroupAssignmentScheduleOperationOptions())
 				if err != nil {
-					if response.WasNotFound(resp.HttpResponse) {
+					if response.WasNotFound(getResp.HttpResponse) {
 						return pointer.To(false), nil
 					}
 					return nil, fmt.Errorf("waiting for creation of %s: %+v", id, err)
 				}
+				if getResp.Model == nil {
+					return pointer.To(false), nil
+				}
+				if !scheduleMatchesModel(&getResp.Model.ScheduleInfo, getResp.Model.GroupId.GetOrZero(), getResp.Model.PrincipalId.GetOrZero(), string(getResp.Model.AccessId), model, expirationConfigured) {
+					return pointer.To(false), nil
+				}
+				verifiedSchedule = getResp.Model
 				return pointer.To(true), nil
 			}); err != nil {
 				return fmt.Errorf("retrieving %s: %+v", id, err)
 			}
+
+			metadata.SetOperationValue(assignmentScheduleHandoffKey{}, &assignmentScheduleHandoff{
+				Schedule: verifiedSchedule,
+				Request:  request,
+			})
 
 			return nil
 		},
@@ -127,6 +160,7 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Read() sdk.ResourceFunc
 		Func: func(ctx context.Context, metadata sdk.ResourceMetaData) error {
 			scheduleClient := metadata.Client.IdentityGovernance.PrivilegedAccessGroupAssignmentScheduleClient
 			requestsClient := metadata.Client.IdentityGovernance.PrivilegedAccessGroupAssignmentScheduleRequestClient
+			cache := metadata.Client.IdentityGovernance.AssignmentScheduleCache
 
 			resourceId, err := parse.ParsePrivilegedAccessGroupScheduleID(metadata.ResourceData.Id())
 			if err != nil {
@@ -138,82 +172,64 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Read() sdk.ResourceFunc
 				return fmt.Errorf("decoding: %+v", err)
 			}
 
+			var schedule *stable.PrivilegedAccessGroupAssignmentSchedule
+			var request *stable.PrivilegedAccessGroupAssignmentScheduleRequest
+			fromHandoff := false
+
+			if handedOff, ok := metadata.ConsumeOperationValue(assignmentScheduleHandoffKey{}); ok {
+				if h, ok := handedOff.(*assignmentScheduleHandoff); ok && h != nil {
+					schedule = h.Schedule
+					request = h.Request
+					fromHandoff = true
+				}
+			}
+
+			isImport := model.PrincipalId == ""
 			id := stable.NewIdentityGovernancePrivilegedAccessGroupAssignmentScheduleID(resourceId.ID())
 
-			scheduleResp, err := scheduleClient.GetPrivilegedAccessGroupAssignmentSchedule(ctx, id, privilegedaccessgroupassignmentschedule.DefaultGetPrivilegedAccessGroupAssignmentScheduleOperationOptions())
-			if err != nil && !response.WasNotFound(scheduleResp.HttpResponse) {
-				return fmt.Errorf("retrieving %s: %+v", id, err)
-			}
-
-			schedule := scheduleResp.Model
-
-			// Some details are only available on the request which is used for the create/update of the schedule.
-			// Schedule requests are never deleted. New ones are created when changes are made.
-			// Therefore, on read, we need to find the latest version of the request.
-			// This is to cater for changes being made outside of Terraform.
-			options := privilegedaccessgroupassignmentschedulerequest.ListPrivilegedAccessGroupAssignmentScheduleRequestsOperationOptions{
-				Filter: pointer.To(fmt.Sprintf("groupId eq '%s' and targetScheduleId eq '%s'", resourceId.GroupId, resourceId.ID())),
-				OrderBy: pointer.To(odata.OrderBy{
-					Field:     "createdDateTime",
-					Direction: odata.Descending,
-				}),
-			}
-			requestsResp, err := requestsClient.ListPrivilegedAccessGroupAssignmentScheduleRequests(ctx, options)
-			if err != nil {
-				return fmt.Errorf("listing requests: %v", err)
-			}
-
-			var request *stable.PrivilegedAccessGroupAssignmentScheduleRequest
-
-			requests := requestsResp.Model
-			if requests == nil || len(*requests) == 0 {
-				if response.WasNotFound(scheduleResp.HttpResponse) {
-					// No request and no schedule was found
-					return metadata.MarkAsGone(resourceId)
-				}
-			} else {
-				request = pointer.To((*requests)[0])
-			}
-
-			var scheduleInfo *stable.RequestSchedule
-
-			if request != nil {
-				// The request is still present, populate from the request
-				scheduleInfo = request.ScheduleInfo
-
-				model.AssignmentType = string(request.AccessId)
-				model.GroupId = request.GroupId.GetOrZero()
-				model.Justification = request.Justification.GetOrZero()
-				model.PrincipalId = request.PrincipalId.GetOrZero()
-				model.Status = pointer.From(request.Status)
-
-				if ticketInfo := request.TicketInfo; ticketInfo != nil {
-					model.TicketNumber = ticketInfo.TicketNumber.GetOrZero()
-					model.TicketSystem = ticketInfo.TicketSystem.GetOrZero()
-				}
-			} else if schedule != nil {
-				// The request has likely expired, so populate from the schedule
-				scheduleInfo = &schedule.ScheduleInfo
-
-				model.AssignmentType = string(schedule.AccessId)
-				model.GroupId = schedule.GroupId.GetOrZero()
-				model.PrincipalId = schedule.PrincipalId.GetOrZero()
-				model.Status = schedule.Status.GetOrZero()
-			}
-
-			if scheduleInfo != nil {
-				model.StartDate = scheduleInfo.StartDateTime.GetOrZero()
-
-				if expiration := scheduleInfo.Expiration; expiration != nil {
-					model.Duration = expiration.Duration.GetOrZero()
-					model.ExpirationDate = expiration.EndDateTime.GetOrZero()
-
-					if expiration.Type != nil {
-						model.PermanentAssignment = *expiration.Type == stable.ExpirationPatternType_NoExpiration
+			if !fromHandoff {
+				if !isImport && cache != nil {
+					cached, found, err := cache.Get(ctx, model.PrincipalId, resourceId.ID(), func(ctx context.Context) (map[string]stable.PrivilegedAccessGroupAssignmentSchedule, error) {
+						return listAssignmentSchedulesByPrincipal(ctx, scheduleClient, model.PrincipalId)
+					})
+					if err != nil {
+						return fmt.Errorf("listing assignment schedules for principal %q: %+v", model.PrincipalId, err)
+					}
+					if found {
+						c := cached
+						schedule = &c
 					}
 				}
+
+				// Confirm directly on import or unexpected absence from the cached principal listing.
+				if schedule == nil {
+					scheduleResp, err := scheduleClient.GetPrivilegedAccessGroupAssignmentSchedule(ctx, id, privilegedaccessgroupassignmentschedule.DefaultGetPrivilegedAccessGroupAssignmentScheduleOperationOptions())
+					if err != nil && !response.WasNotFound(scheduleResp.HttpResponse) {
+						return fmt.Errorf("retrieving %s: %+v", id, err)
+					}
+					schedule = scheduleResp.Model
+				}
+
+				// Only query assignmentScheduleRequests when:
+				//   - the schedule was not found (distinguish pending approval from revoked/expired),
+				//   - importing (populate request-only audit fields), or
+				//   - duration is configured (in case Graph resolved duration to endDateTime on schedule).
+				if schedule == nil || isImport || model.Duration != "" {
+					requests, err := listAssignmentRequestsForSchedule(ctx, requestsClient, resourceId.GroupId, resourceId.ID())
+					if err != nil {
+						return fmt.Errorf("listing requests: %v", err)
+					}
+					request = pickLatestAssignmentRequest(requests)
+				}
 			}
 
+			if schedule == nil {
+				if request == nil || isRemovalScheduleRequestAction(request.Action) || !isPendingScheduleRequestStatus(pointer.From(request.Status)) {
+					return metadata.MarkAsGone(resourceId)
+				}
+			}
+
+			encodeAssignmentScheduleModel(&model, schedule, request)
 			return metadata.Encode(&model)
 		},
 	}
@@ -225,6 +241,7 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Update() sdk.ResourceFu
 		Func: func(ctx context.Context, metadata sdk.ResourceMetaData) error {
 			client := metadata.Client.IdentityGovernance.PrivilegedAccessGroupAssignmentScheduleRequestClient
 			scheduleClient := metadata.Client.IdentityGovernance.PrivilegedAccessGroupAssignmentScheduleClient
+			cache := metadata.Client.IdentityGovernance.AssignmentScheduleCache
 
 			resourceId, err := parse.ParsePrivilegedAccessGroupScheduleID(metadata.ResourceData.Id())
 			if err != nil {
@@ -235,6 +252,9 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Update() sdk.ResourceFu
 			if err = metadata.Decode(&model); err != nil {
 				return fmt.Errorf("decoding: %+v", err)
 			}
+
+			cache.Invalidate(model.PrincipalId)
+			defer cache.Invalidate(model.PrincipalId)
 
 			schedule, err := buildScheduleRequest(&model, &metadata)
 			if err != nil {
@@ -270,8 +290,8 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Update() sdk.ResourceFu
 				return fmt.Errorf("creating updated assignment schedule request: ID returned for request is nil/empty")
 			}
 
-			if pointer.From(request.Status) == PrivilegedAccessGroupScheduleRequestStatusFailed {
-				return fmt.Errorf("creating updated assignment schedule request: request is in a failed state")
+			if isTerminalFailureScheduleRequestStatus(pointer.From(request.Status)) {
+				return fmt.Errorf("creating updated assignment schedule request: request is in a terminal failure state (%s)", pointer.From(request.Status))
 			}
 
 			newResourceId, err := parse.ParsePrivilegedAccessGroupScheduleID(request.TargetScheduleId.GetOrZero())
@@ -281,19 +301,33 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Update() sdk.ResourceFu
 
 			metadata.SetID(newResourceId)
 
+			expirationConfigured := isExpirationConfigured(&model, &metadata)
 			id := stable.NewIdentityGovernancePrivilegedAccessGroupAssignmentScheduleID(newResourceId.ID())
-			if err = consistency.WaitForUpdate(ctx, func(ctx context.Context) (*bool, error) {
-				resp, err := scheduleClient.GetPrivilegedAccessGroupAssignmentSchedule(ctx, id, privilegedaccessgroupassignmentschedule.DefaultGetPrivilegedAccessGroupAssignmentScheduleOperationOptions())
+			var verifiedSchedule *stable.PrivilegedAccessGroupAssignmentSchedule
+			if err = consistency.WaitUntil(ctx, schedulePollInitialDelay, schedulePollMaxDelay, func(ctx context.Context) (*bool, error) {
+				getResp, err := scheduleClient.GetPrivilegedAccessGroupAssignmentSchedule(ctx, id, privilegedaccessgroupassignmentschedule.DefaultGetPrivilegedAccessGroupAssignmentScheduleOperationOptions())
 				if err != nil {
-					if response.WasNotFound(resp.HttpResponse) {
+					if response.WasNotFound(getResp.HttpResponse) {
 						return pointer.To(false), nil
 					}
 					return nil, fmt.Errorf("waiting for update of %s: %+v", id, err)
 				}
+				if getResp.Model == nil {
+					return pointer.To(false), nil
+				}
+				if !scheduleMatchesModel(&getResp.Model.ScheduleInfo, getResp.Model.GroupId.GetOrZero(), getResp.Model.PrincipalId.GetOrZero(), string(getResp.Model.AccessId), model, expirationConfigured) {
+					return pointer.To(false), nil
+				}
+				verifiedSchedule = getResp.Model
 				return pointer.To(true), nil
 			}); err != nil {
 				return fmt.Errorf("retrieving %s: %+v", id, err)
 			}
+
+			metadata.SetOperationValue(assignmentScheduleHandoffKey{}, &assignmentScheduleHandoff{
+				Schedule: verifiedSchedule,
+				Request:  request,
+			})
 
 			return nil
 		},
@@ -305,6 +339,7 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Delete() sdk.ResourceFu
 		Timeout: 5 * time.Minute,
 		Func: func(ctx context.Context, metadata sdk.ResourceMetaData) error {
 			client := metadata.Client.IdentityGovernance.PrivilegedAccessGroupAssignmentScheduleRequestClient
+			cache := metadata.Client.IdentityGovernance.AssignmentScheduleCache
 
 			resourceId, err := parse.ParsePrivilegedAccessGroupScheduleID(metadata.ResourceData.Id())
 			if err != nil {
@@ -316,6 +351,9 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Delete() sdk.ResourceFu
 				return fmt.Errorf("decoding: %+v", err)
 			}
 
+			cache.Invalidate(model.PrincipalId)
+			defer cache.Invalidate(model.PrincipalId)
+
 			switch model.Status {
 			case PrivilegedAccessGroupScheduleRequestStatusDenied,
 				PrivilegedAccessGroupScheduleRequestStatusFailed,
@@ -324,7 +362,15 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Delete() sdk.ResourceFu
 				PrivilegedAccessGroupScheduleRequestStatusPendingApproval,
 				PrivilegedAccessGroupScheduleRequestStatusPendingProvisioning,
 				PrivilegedAccessGroupScheduleRequestStatusPendingScheduleCreation:
-				return cancelAssignmentRequest(ctx, metadata, client, stable.NewIdentityGovernancePrivilegedAccessGroupAssignmentScheduleRequestID(resourceId.ID()))
+				requests, listErr := listAssignmentRequestsForSchedule(ctx, client, resourceId.GroupId, resourceId.ID())
+				if listErr != nil {
+					return fmt.Errorf("listing requests for cancellation of %s: %v", resourceId.ID(), listErr)
+				}
+				latest := pickLatestAssignmentRequest(requests)
+				if latest == nil || latest.Id == nil || *latest.Id == "" {
+					return metadata.MarkAsGone(resourceId)
+				}
+				return cancelAssignmentRequest(ctx, metadata, client, stable.NewIdentityGovernancePrivilegedAccessGroupAssignmentScheduleRequestID(*latest.Id))
 			case PrivilegedAccessGroupScheduleRequestStatusProvisioned,
 				PrivilegedAccessGroupScheduleRequestStatusScheduleCreated:
 				return revokeAssignmentRequest(ctx, metadata, client, *resourceId, model)
@@ -335,6 +381,96 @@ func (r PrivilegedAccessGroupAssignmentScheduleResource) Delete() sdk.ResourceFu
 
 			return fmt.Errorf("unable to destroy due to unknown status: %s", model.Status)
 		},
+	}
+}
+
+func listAssignmentSchedulesByPrincipal(ctx context.Context, client *privilegedaccessgroupassignmentschedule.PrivilegedAccessGroupAssignmentScheduleClient, principalId string) (map[string]stable.PrivilegedAccessGroupAssignmentSchedule, error) {
+	options := privilegedaccessgroupassignmentschedule.ListPrivilegedAccessGroupAssignmentSchedulesOperationOptions{
+		Filter: pointer.To(fmt.Sprintf("principalId eq '%s'", odata.EscapeSingleQuote(principalId))),
+	}
+	resp, err := client.ListPrivilegedAccessGroupAssignmentSchedules(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]stable.PrivilegedAccessGroupAssignmentSchedule)
+	if resp.Model != nil {
+		for _, item := range *resp.Model {
+			if item.Id != nil && *item.Id != "" {
+				out[*item.Id] = item
+			}
+		}
+	}
+	return out, nil
+}
+
+func listAssignmentRequestsForSchedule(ctx context.Context, client *privilegedaccessgroupassignmentschedulerequest.PrivilegedAccessGroupAssignmentScheduleRequestClient, groupId, targetScheduleId string) ([]stable.PrivilegedAccessGroupAssignmentScheduleRequest, error) {
+	options := privilegedaccessgroupassignmentschedulerequest.ListPrivilegedAccessGroupAssignmentScheduleRequestsOperationOptions{
+		Filter: pointer.To(fmt.Sprintf("groupId eq '%s' and targetScheduleId eq '%s'", odata.EscapeSingleQuote(groupId), odata.EscapeSingleQuote(targetScheduleId))),
+		OrderBy: pointer.To(odata.OrderBy{
+			Field:     "createdDateTime",
+			Direction: odata.Descending,
+		}),
+	}
+	resp, err := client.ListPrivilegedAccessGroupAssignmentScheduleRequests(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Model == nil {
+		return nil, nil
+	}
+	return *resp.Model, nil
+}
+
+func encodeAssignmentScheduleModel(model *PrivilegedAccessGroupScheduleModel, schedule *stable.PrivilegedAccessGroupAssignmentSchedule, request *stable.PrivilegedAccessGroupAssignmentScheduleRequest) {
+	var scheduleInfo *stable.RequestSchedule
+
+	if schedule != nil {
+		scheduleInfo = &schedule.ScheduleInfo
+		model.AssignmentType = string(schedule.AccessId)
+		model.GroupId = schedule.GroupId.GetOrZero()
+		model.PrincipalId = schedule.PrincipalId.GetOrZero()
+		model.Status = schedule.Status.GetOrZero()
+	}
+
+	if request != nil {
+		if schedule == nil {
+			scheduleInfo = request.ScheduleInfo
+			model.AssignmentType = string(request.AccessId)
+			model.GroupId = request.GroupId.GetOrZero()
+			model.PrincipalId = request.PrincipalId.GetOrZero()
+			model.Status = pointer.From(request.Status)
+		}
+		if j := request.Justification.GetOrZero(); j != "" {
+			model.Justification = j
+		}
+		if ticketInfo := request.TicketInfo; ticketInfo != nil {
+			if tn := ticketInfo.TicketNumber.GetOrZero(); tn != "" {
+				model.TicketNumber = tn
+			}
+			if ts := ticketInfo.TicketSystem.GetOrZero(); ts != "" {
+				model.TicketSystem = ts
+			}
+		}
+	}
+
+	if scheduleInfo != nil {
+		model.StartDate = scheduleInfo.StartDateTime.GetOrZero()
+
+		if expiration := scheduleInfo.Expiration; expiration != nil {
+			model.Duration = expiration.Duration.GetOrZero()
+			model.ExpirationDate = expiration.EndDateTime.GetOrZero()
+
+			if expiration.Type != nil {
+				model.PermanentAssignment = *expiration.Type == stable.ExpirationPatternType_NoExpiration
+			}
+		}
+	}
+
+	// Preserve original ISO duration from request if Graph converted schedule expiration to afterDateTime.
+	if model.Duration == "" && request != nil && request.ScheduleInfo != nil && request.ScheduleInfo.Expiration != nil {
+		if d := request.ScheduleInfo.Expiration.Duration.GetOrZero(); d != "" {
+			model.Duration = d
+		}
 	}
 }
 

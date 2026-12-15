@@ -4,6 +4,7 @@
 package client
 
 import (
+	"github.com/hashicorp/go-azure-sdk/microsoft-graph/common-types/stable"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/identitygovernance/beta/entitlementmanagementaccesspackage"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/identitygovernance/beta/entitlementmanagementaccesspackageaccesspackageresourcerolescope"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/identitygovernance/beta/entitlementmanagementaccesspackageassignmentpolicy"
@@ -37,6 +38,9 @@ type Client struct {
 	PrivilegedAccessGroupEligibilityScheduleClient         *privilegedaccessgroupeligibilityschedule.PrivilegedAccessGroupEligibilityScheduleClient
 	PrivilegedAccessGroupEligibilityScheduleInstanceClient *privilegedaccessgroupeligibilityscheduleinstance.PrivilegedAccessGroupEligibilityScheduleInstanceClient
 	PrivilegedAccessGroupEligibilityScheduleRequestClient  *privilegedaccessgroupeligibilityschedulerequest.PrivilegedAccessGroupEligibilityScheduleRequestClient
+
+	AssignmentScheduleCache  *AssignmentScheduleCache
+	EligibilityScheduleCache *EligibilityScheduleCache
 }
 
 func NewClient(o *common.ClientOptions) (*Client, error) {
@@ -140,5 +144,8 @@ func NewClient(o *common.ClientOptions) (*Client, error) {
 		PrivilegedAccessGroupEligibilityScheduleClient:         privilegedAccessGroupEligibilityScheduleClient,
 		PrivilegedAccessGroupEligibilityScheduleInstanceClient: privilegedAccessGroupEligibilityScheduleInstanceClient,
 		PrivilegedAccessGroupEligibilityScheduleRequestClient:  privilegedAccessGroupEligibilityScheduleRequestClient,
+
+		AssignmentScheduleCache:  NewPrincipalScheduleCache[stable.PrivilegedAccessGroupAssignmentSchedule](defaultPIMScheduleCacheTTL),
+		EligibilityScheduleCache: NewPrincipalScheduleCache[stable.PrivilegedAccessGroupEligibilitySchedule](defaultPIMScheduleCacheTTL),
 	}, nil
 }

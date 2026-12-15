@@ -152,8 +152,10 @@ func buildScheduleRequest(model *PrivilegedAccessGroupScheduleModel, metadata *s
 		}
 	}
 
+	expirationConfigured := isExpirationConfigured(model, metadata)
+
 	switch {
-	case model.ExpirationDate != "":
+	case expirationConfigured:
 		var err error
 		expiryDate, err = time.Parse(time.RFC3339, model.ExpirationDate)
 		if err != nil {
@@ -164,7 +166,7 @@ func buildScheduleRequest(model *PrivilegedAccessGroupScheduleModel, metadata *s
 			return nil, fmt.Errorf("`expiration_date` must be at least 5 minutes after `start_date`")
 		}
 
-		if metadata.ResourceData.HasChange("expiry_date") && expiryDate.Before(time.Now().Add(5*time.Minute)) {
+		if metadata.ResourceData.HasChange("expiration_date") && expiryDate.Before(time.Now().Add(5*time.Minute)) {
 			return nil, fmt.Errorf("`expiration_date` must be at least 5 minutes in the future")
 		}
 
@@ -183,4 +185,158 @@ func buildScheduleRequest(model *PrivilegedAccessGroupScheduleModel, metadata *s
 	}
 
 	return &schedule, nil
+}
+
+const (
+	schedulePollInitialDelay = 500 * time.Millisecond
+	schedulePollMaxDelay     = 5 * time.Second
+)
+
+func isExpirationConfigured(model *PrivilegedAccessGroupScheduleModel, metadata *sdk.ResourceMetaData) bool {
+	if model.ExpirationDate == "" {
+		return false
+	}
+	if metadata != nil && metadata.ResourceData != nil {
+		if rawCfg := metadata.ResourceData.GetRawConfig(); !rawCfg.IsNull() && rawCfg.Type().IsObjectType() {
+			return !pluginsdk.IsExplicitlyNullInConfig(metadata.ResourceData, "expiration_date")
+		}
+	}
+	return true
+}
+
+func isApprovalPendingScheduleRequestStatus(status string) bool {
+	switch status {
+	case PrivilegedAccessGroupScheduleRequestStatusPendingApproval,
+		PrivilegedAccessGroupScheduleRequestStatusPendingAdminDecision:
+		return true
+	}
+	return false
+}
+
+func isPendingScheduleRequestStatus(status string) bool {
+	switch status {
+	case PrivilegedAccessGroupScheduleRequestStatusGranted,
+		PrivilegedAccessGroupScheduleRequestStatusPendingAdminDecision,
+		PrivilegedAccessGroupScheduleRequestStatusPendingApproval,
+		PrivilegedAccessGroupScheduleRequestStatusPendingProvisioning,
+		PrivilegedAccessGroupScheduleRequestStatusPendingScheduleCreation:
+		return true
+	}
+	return false
+}
+
+func isTerminalFailureScheduleRequestStatus(status string) bool {
+	switch status {
+	case PrivilegedAccessGroupScheduleRequestStatusFailed,
+		PrivilegedAccessGroupScheduleRequestStatusDenied:
+		return true
+	}
+	return false
+}
+
+func isRemovalScheduleRequestAction(action *stable.ScheduleRequestActions) bool {
+	if action == nil {
+		return false
+	}
+	switch *action {
+	case stable.ScheduleRequestActions_AdminRemove,
+		stable.ScheduleRequestActions_SelfDeactivate:
+		return true
+	}
+	return false
+}
+
+// scheduleMatchesModel confirms that the retrieved schedule reflects the intended
+// principal, group, access relationship, and expiration pattern rather than merely existing.
+func scheduleMatchesModel(scheduleInfo *stable.RequestSchedule, groupId, principalId, accessId string, model PrivilegedAccessGroupScheduleModel, expirationConfigured bool) bool {
+	if groupId != model.GroupId || principalId != model.PrincipalId || accessId != model.AssignmentType {
+		return false
+	}
+	if scheduleInfo == nil || scheduleInfo.Expiration == nil || scheduleInfo.Expiration.Type == nil {
+		return false
+	}
+
+	exp := scheduleInfo.Expiration
+	switch {
+	case expirationConfigured:
+		if *exp.Type != stable.ExpirationPatternType_AfterDateTime {
+			return false
+		}
+		return rfc3339TimesEqual(exp.EndDateTime.GetOrZero(), model.ExpirationDate)
+
+	case model.Duration != "":
+		// Graph may either preserve afterDuration or resolve it to afterDateTime.
+		if *exp.Type == stable.ExpirationPatternType_AfterDuration {
+			return exp.Duration.GetOrZero() == model.Duration
+		}
+		return *exp.Type == stable.ExpirationPatternType_AfterDateTime && exp.EndDateTime.GetOrZero() != ""
+
+	case model.PermanentAssignment:
+		return *exp.Type == stable.ExpirationPatternType_NoExpiration
+	}
+
+	return true
+}
+
+func rfc3339TimesEqual(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ta, errA := time.Parse(time.RFC3339Nano, a)
+	tb, errB := time.Parse(time.RFC3339Nano, b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return ta.Equal(tb)
+}
+
+func parseGraphTimestamp(ts string) (time.Time, bool) {
+	if ts == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, ts)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+// pickLatestAssignmentRequest returns the newest request by parsed createdDateTime
+// across all pages rather than assuming server-side $orderby.
+func pickLatestAssignmentRequest(requests []stable.PrivilegedAccessGroupAssignmentScheduleRequest) *stable.PrivilegedAccessGroupAssignmentScheduleRequest {
+	if len(requests) == 0 {
+		return nil
+	}
+	bestIdx := 0
+	bestTime, bestValid := parseGraphTimestamp(requests[0].CreatedDateTime.GetOrZero())
+	for i := 1; i < len(requests); i++ {
+		t, valid := parseGraphTimestamp(requests[i].CreatedDateTime.GetOrZero())
+		if valid && (!bestValid || t.After(bestTime)) {
+			bestIdx = i
+			bestTime = t
+			bestValid = true
+		}
+	}
+	chosen := requests[bestIdx]
+	return &chosen
+}
+
+// pickLatestEligibilityRequest returns the newest request by parsed createdDateTime
+// across all pages rather than assuming server-side $orderby.
+func pickLatestEligibilityRequest(requests []stable.PrivilegedAccessGroupEligibilityScheduleRequest) *stable.PrivilegedAccessGroupEligibilityScheduleRequest {
+	if len(requests) == 0 {
+		return nil
+	}
+	bestIdx := 0
+	bestTime, bestValid := parseGraphTimestamp(requests[0].CreatedDateTime.GetOrZero())
+	for i := 1; i < len(requests); i++ {
+		t, valid := parseGraphTimestamp(requests[i].CreatedDateTime.GetOrZero())
+		if valid && (!bestValid || t.After(bestTime)) {
+			bestIdx = i
+			bestTime = t
+			bestValid = true
+		}
+	}
+	chosen := requests[bestIdx]
+	return &chosen
 }
