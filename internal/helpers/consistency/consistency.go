@@ -121,3 +121,40 @@ func WaitForUpdateWithTimeoutDelayStart(ctx context.Context, timeout, delay time
 	}
 	return res.(bool), err
 }
+
+// WaitUntil invokes f immediately and repeats with bounded exponential backoff
+// until f returns (true, nil), returns a non-nil error, or ctx is done.
+// Unlike WaitForUpdate, it does not enforce 5 consecutive 5-second polls when
+// the caller verifies the exact target state directly.
+func WaitUntil(ctx context.Context, initialDelay, maxDelay time.Duration, f ChangeFunc) error {
+	if initialDelay <= 0 {
+		initialDelay = 500 * time.Millisecond
+	}
+	if maxDelay < initialDelay {
+		maxDelay = initialDelay
+	}
+
+	delay := initialDelay
+	for {
+		done, err := f(ctx)
+		if err != nil {
+			return err
+		}
+		if done != nil && *done {
+			return nil
+		}
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+
+		delay *= 2
+		if delay > maxDelay {
+			delay = maxDelay
+		}
+	}
+}

@@ -11,14 +11,14 @@ import (
 	"github.com/hashicorp/go-azure-helpers/lang/pointer"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/common-types/stable"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/policies/stable/rolemanagementpolicy"
-	"github.com/hashicorp/go-azure-sdk/microsoft-graph/policies/stable/rolemanagementpolicyassignment"
 	"github.com/hashicorp/go-azure-sdk/sdk/nullable"
-	"github.com/hashicorp/go-azure-sdk/sdk/odata"
 	"github.com/hashicorp/terraform-provider-azuread/internal/helpers/tf/pluginsdk"
 	"github.com/hashicorp/terraform-provider-azuread/internal/helpers/tf/validation"
 	"github.com/hashicorp/terraform-provider-azuread/internal/sdk"
 	"github.com/hashicorp/terraform-provider-azuread/internal/services/policies/parse"
 )
+
+type groupPolicyHandoffKey struct{}
 
 type GroupRoleManagementPolicyModel struct {
 	Description             string                                             `tfschema:"description"`
@@ -356,46 +356,40 @@ func (r GroupRoleManagementPolicyResource) Create() sdk.ResourceFunc {
 				return fmt.Errorf("decoding: %+v", err)
 			}
 
-			// Fetch the existing policy, as they already exist
-			policyId, err := getPolicyId(ctx, metadata, model.GroupId, model.RoleId)
+			// Fetch the existing policy assignment and rules in a single expanded call
+			// (polling with short backoff only if the group's default policy is not yet provisioned).
+			current, err := waitForExpandedGroupPolicy(ctx, metadata, model.GroupId, model.RoleId, nil)
 			if err != nil {
-				return fmt.Errorf("parsing policy ID: %v", err)
+				return fmt.Errorf("retrieving existing policy: %v", err)
 			}
 
-			id := stable.NewPolicyRoleManagementPolicyID(policyId.ID())
-
-			options := rolemanagementpolicy.GetRoleManagementPolicyOperationOptions{
-				Expand: &odata.Expand{
-					Relationship: "*",
-				},
-			}
-
-			resp, err := client.GetRoleManagementPolicy(ctx, id, options)
-			if err != nil {
-				return fmt.Errorf("retrieving %s: %v", id, err)
-			}
-
-			roleManagementPolicy := resp.Model
-			if roleManagementPolicy == nil {
-				return fmt.Errorf("retrieving %s: API error, result was nil", id)
-			}
-
-			policyUpdate, err := buildPolicyForUpdate(pointer.To(metadata), roleManagementPolicy)
+			policyUpdate, err := buildPolicyForUpdate(pointer.To(metadata), current.Policy)
 			if err != nil {
 				return fmt.Errorf("building update request: %v", err)
 			}
 
+			intendedRules := pointer.From(policyUpdate.Rules)
+			if len(intendedRules) == 0 || policyMatchesRules(current.Policy, intendedRules) {
+				metadata.SetID(current.PolicyID)
+				metadata.SetOperationValue(groupPolicyHandoffKey{}, current)
+				return nil
+			}
+
+			id := stable.NewPolicyRoleManagementPolicyID(current.PolicyID.ID())
 			if _, err = client.UpdateRoleManagementPolicy(ctx, id, *policyUpdate, rolemanagementpolicy.DefaultUpdateRoleManagementPolicyOperationOptions()); err != nil {
 				return fmt.Errorf("creating %s: %v", id, err)
 			}
 
-			// Update the ID as it changes on modification
-			policyId, err = getPolicyId(ctx, metadata, model.GroupId, model.RoleId)
+			// Re-resolve the assignment (policy ID can change on modification) and verify intended rules.
+			verified, err := waitForExpandedGroupPolicy(ctx, metadata, model.GroupId, model.RoleId, func(candidate *expandedGroupPolicy) bool {
+				return policyMatchesRules(candidate.Policy, intendedRules)
+			})
 			if err != nil {
-				return fmt.Errorf("parsing policy ID: %v", err)
+				return fmt.Errorf("verifying created policy: %v", err)
 			}
 
-			metadata.SetID(policyId)
+			metadata.SetID(verified.PolicyID)
+			metadata.SetOperationValue(groupPolicyHandoffKey{}, verified)
 
 			return nil
 		},
@@ -406,9 +400,6 @@ func (r GroupRoleManagementPolicyResource) Read() sdk.ResourceFunc {
 	return sdk.ResourceFunc{
 		Timeout: 5 * time.Minute,
 		Func: func(ctx context.Context, metadata sdk.ResourceMetaData) error {
-			client := metadata.Client.Policies.RoleManagementPolicyClient
-			assignmentClient := metadata.Client.Policies.RoleManagementPolicyAssignmentClient
-
 			policyId, err := parse.ParseRoleManagementPolicyID(metadata.ResourceData.Id())
 			if err != nil {
 				return fmt.Errorf("parsing policy ID: %v", err)
@@ -419,40 +410,36 @@ func (r GroupRoleManagementPolicyResource) Read() sdk.ResourceFunc {
 				return fmt.Errorf("decoding: %+v", err)
 			}
 
-			id := stable.NewPolicyRoleManagementPolicyID(policyId.ID())
-
-			policyOptions := rolemanagementpolicy.GetRoleManagementPolicyOperationOptions{
-				Expand: &odata.Expand{
-					Relationship: "*",
-				},
+			var resolved *expandedGroupPolicy
+			if handedOff, ok := metadata.ConsumeOperationValue(groupPolicyHandoffKey{}); ok {
+				if v, ok := handedOff.(*expandedGroupPolicy); ok && v != nil {
+					resolved = v
+				}
 			}
 
-			policyResp, err := client.GetRoleManagementPolicy(ctx, id, policyOptions)
-			if err != nil {
-				return fmt.Errorf("retrieving %s: %v", id, err)
+			if resolved == nil {
+				if model.RoleId != "" {
+					var exists bool
+					resolved, exists, err = fetchExpandedGroupPolicy(ctx, metadata, policyId.ScopeId, model.RoleId)
+					if err != nil {
+						return fmt.Errorf("retrieving %s: %v", policyId.ID(), err)
+					}
+					if !exists {
+						return fmt.Errorf("retrieving %s: expected 1 assignment, got 0", policyId.ID())
+					}
+					if resolved.PolicyID.ID() != policyId.ID() {
+						metadata.SetID(resolved.PolicyID)
+					}
+				} else {
+					resolved, err = fetchExpandedGroupPolicyByPolicyID(ctx, metadata, policyId)
+					if err != nil {
+						return err
+					}
+				}
 			}
 
-			policy := policyResp.Model
-			if policy == nil {
-				return fmt.Errorf("retrieving %s: API error, model was nil", id)
-			}
-
-			assignmentOptions := rolemanagementpolicyassignment.ListRoleManagementPolicyAssignmentsOperationOptions{
-				Filter: pointer.To(fmt.Sprintf("scopeType eq 'Group' and scopeId eq '%s' and policyId eq '%s'", policyId.ScopeId, id.UnifiedRoleManagementPolicyId)),
-			}
-			resp, err := assignmentClient.ListRoleManagementPolicyAssignments(ctx, assignmentOptions)
-			if err != nil {
-				return fmt.Errorf("retrieving %s: %v", id, err)
-			}
-
-			if resp.Model == nil {
-				return fmt.Errorf("retrieving %s: expected 1 assignment, got nil result", id)
-			}
-			if len(*resp.Model) != 1 {
-				return fmt.Errorf("retrieving %s: expected 1 assignment, got %d", id, len(*resp.Model))
-			}
-
-			assignment := (*resp.Model)[0]
+			policy := resolved.Policy
+			assignment := resolved.Assignment
 
 			model.Description = pointer.From(policy.Description)
 			model.DisplayName = pointer.From(policy.DisplayName)
@@ -629,40 +616,41 @@ func (r GroupRoleManagementPolicyResource) Update() sdk.ResourceFunc {
 				return fmt.Errorf("decoding: %+v", err)
 			}
 
-			id := stable.NewPolicyRoleManagementPolicyID(policyId.ID())
-
-			policyOptions := rolemanagementpolicy.GetRoleManagementPolicyOperationOptions{
-				Expand: &odata.Expand{
-					Relationship: "*",
-				},
-			}
-
-			policyResp, err := client.GetRoleManagementPolicy(ctx, id, policyOptions)
+			current, exists, err := fetchExpandedGroupPolicy(ctx, metadata, policyId.ScopeId, model.RoleId)
 			if err != nil {
-				return fmt.Errorf("retrieving %s: %v", id, err)
+				return fmt.Errorf("retrieving %s: %v", policyId.ID(), err)
+			}
+			if !exists {
+				return fmt.Errorf("retrieving %s: expected 1 assignment, got 0", policyId.ID())
 			}
 
-			policy := policyResp.Model
-			if policy == nil {
-				return fmt.Errorf("retrieving %s: API error, model was nil", id)
-			}
-
-			policyUpdate, err := buildPolicyForUpdate(pointer.To(metadata), policy)
+			policyUpdate, err := buildPolicyForUpdate(pointer.To(metadata), current.Policy)
 			if err != nil {
 				return fmt.Errorf("building update request: %v", err)
 			}
 
+			intendedRules := pointer.From(policyUpdate.Rules)
+			if len(intendedRules) == 0 || policyMatchesRules(current.Policy, intendedRules) {
+				metadata.SetID(current.PolicyID)
+				metadata.SetOperationValue(groupPolicyHandoffKey{}, current)
+				return nil
+			}
+
+			id := stable.NewPolicyRoleManagementPolicyID(current.PolicyID.ID())
 			if _, err = client.UpdateRoleManagementPolicy(ctx, id, *policyUpdate, rolemanagementpolicy.DefaultUpdateRoleManagementPolicyOperationOptions()); err != nil {
 				return fmt.Errorf("updating %s: %v", id, err)
 			}
 
-			// Update the ID as it changes on modification
-			policyId, err = getPolicyId(ctx, metadata, model.GroupId, model.RoleId)
+			// Re-resolve the assignment (policy ID can change on modification) and verify intended rules.
+			verified, err := waitForExpandedGroupPolicy(ctx, metadata, model.GroupId, model.RoleId, func(candidate *expandedGroupPolicy) bool {
+				return policyMatchesRules(candidate.Policy, intendedRules)
+			})
 			if err != nil {
-				return fmt.Errorf("parsing policy ID: %v", err)
+				return fmt.Errorf("verifying updated policy: %v", err)
 			}
 
-			metadata.SetID(policyId)
+			metadata.SetID(verified.PolicyID)
+			metadata.SetOperationValue(groupPolicyHandoffKey{}, verified)
 
 			return nil
 		},

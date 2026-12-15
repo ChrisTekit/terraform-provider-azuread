@@ -5,6 +5,7 @@ package sdk
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/go-azure-helpers/resourcemanager/resourceids"
@@ -190,6 +191,28 @@ type ResourceMetaData struct {
 
 	// serializationDebugLogger is used for testing purposes
 	serializationDebugLogger Logger
+
+	// operationValues holds single-use values handed off from Create/Update to the
+	// wrapper's immediate post-write Read within the same resource operation.
+	operationValues *sync.Map
+}
+
+// SetOperationValue stores a value scoped to the current Create/Update operation
+// so the wrapper's immediate follow-up Read can reuse verified API results.
+func (rmd ResourceMetaData) SetOperationValue(key, value interface{}) {
+	if rmd.operationValues == nil {
+		return
+	}
+	rmd.operationValues.Store(key, value)
+}
+
+// ConsumeOperationValue retrieves and removes a single-use value stored earlier
+// in the same operation. Ordinary Refresh/Import calls always see (nil, false).
+func (rmd ResourceMetaData) ConsumeOperationValue(key interface{}) (interface{}, bool) {
+	if rmd.operationValues == nil {
+		return nil, false
+	}
+	return rmd.operationValues.LoadAndDelete(key)
 }
 
 // MarkAsGone marks this resource as removed in the Remote API, so this is no longer available

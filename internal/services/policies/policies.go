@@ -6,28 +6,46 @@ package policies
 import (
 	"context"
 	"fmt"
+	"sort"
+	"time"
 
 	"github.com/hashicorp/go-azure-helpers/lang/pointer"
 	"github.com/hashicorp/go-azure-helpers/lang/response"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/common-types/stable"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/policies/stable/authenticationstrengthpolicycombinationconfiguration"
+	"github.com/hashicorp/go-azure-sdk/microsoft-graph/policies/stable/rolemanagementpolicy"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/policies/stable/rolemanagementpolicyassignment"
+	"github.com/hashicorp/go-azure-sdk/sdk/odata"
 	"github.com/hashicorp/terraform-provider-azuread/internal/helpers/consistency"
 	"github.com/hashicorp/terraform-provider-azuread/internal/sdk"
 	"github.com/hashicorp/terraform-provider-azuread/internal/services/policies/parse"
 )
 
-// There isn't a reliable way to get the policy ID from the policy API, as the policy ID changes with each modification
+const (
+	policyPollInitialDelay = 500 * time.Millisecond
+	policyPollMaxDelay     = 5 * time.Second
+)
 
-// tryGetPolicyId attempts to fetch the policy ID, returning false if not yet available
-func tryGetPolicyId(ctx context.Context, metadata sdk.ResourceMetaData, scopeId, roleDefinitionId string) (*parse.RoleManagementPolicyId, bool, error) {
-	client := metadata.Client.Policies.RoleManagementPolicyAssignmentClient
+type expandedGroupPolicy struct {
+	PolicyID   *parse.RoleManagementPolicyId
+	Assignment *stable.UnifiedRoleManagementPolicyAssignment
+	Policy     *stable.UnifiedRoleManagementPolicy
+}
+
+// fetchExpandedGroupPolicy resolves the group's role management policy assignment
+// and its expanded policy + rules in a single Microsoft Graph request, falling back
+// to an explicit GetRoleManagementPolicy call only if the nested expansion is incomplete.
+func fetchExpandedGroupPolicy(ctx context.Context, metadata sdk.ResourceMetaData, scopeId, roleDefinitionId string) (*expandedGroupPolicy, bool, error) {
+	assignmentClient := metadata.Client.Policies.RoleManagementPolicyAssignmentClient
 
 	options := rolemanagementpolicyassignment.ListRoleManagementPolicyAssignmentsOperationOptions{
-		Filter: pointer.To(fmt.Sprintf("scopeType eq 'Group' and scopeId eq '%s' and roleDefinitionId eq '%s'", scopeId, roleDefinitionId)),
+		Filter: pointer.To(fmt.Sprintf("scopeType eq 'Group' and scopeId eq '%s' and roleDefinitionId eq '%s'", odata.EscapeSingleQuote(scopeId), odata.EscapeSingleQuote(roleDefinitionId))),
+		Expand: &odata.Expand{
+			Relationship: "policy($expand=rules)",
+		},
 	}
 
-	resp, err := client.ListRoleManagementPolicyAssignments(ctx, options)
+	resp, err := assignmentClient.ListRoleManagementPolicyAssignments(ctx, options)
 	if err != nil {
 		return nil, false, fmt.Errorf("could not list existing policy assignments: %v", err)
 	}
@@ -37,7 +55,6 @@ func tryGetPolicyId(ctx context.Context, metadata sdk.ResourceMetaData, scopeId,
 		return nil, false, fmt.Errorf("could not list existing policy assignments: model was nil")
 	}
 
-	// Not yet available - return false instead of error
 	if len(*assignments) == 0 {
 		return nil, false, nil
 	}
@@ -46,13 +63,273 @@ func tryGetPolicyId(ctx context.Context, metadata sdk.ResourceMetaData, scopeId,
 		return nil, false, fmt.Errorf("got the wrong number of policy assignments: expected 1, got %d", len(*assignments))
 	}
 
-	assignmentId, err := parse.ParseRoleManagementPolicyAssignmentID(pointer.From((*assignments)[0].Id))
-	if err != nil {
-		return nil, false, fmt.Errorf("parsing policy assignment ID: %v", err)
+	assignment := (*assignments)[0]
+	if assignment.ScopeId != scopeId || assignment.RoleDefinitionId.GetOrZero() != roleDefinitionId {
+		return nil, false, fmt.Errorf("policy assignment mismatch: expected group %q role %q, got group %q role %q", scopeId, roleDefinitionId, assignment.ScopeId, assignment.RoleDefinitionId.GetOrZero())
 	}
 
-	policyId := parse.NewRoleManagementPolicyID(assignmentId.ScopeType, assignmentId.ScopeId, assignmentId.PolicyId)
-	return policyId, true, nil
+	result, err := finalizeExpandedGroupPolicy(ctx, metadata, assignment)
+	if err != nil {
+		return nil, false, err
+	}
+	return result, true, nil
+}
+
+// fetchExpandedGroupPolicyByPolicyID resolves a group role management policy when
+// the role_id is unknown (e.g., terraform import) by listing the group's assignments
+// with nested policy/rules expansion and matching the exact policy ID.
+func fetchExpandedGroupPolicyByPolicyID(ctx context.Context, metadata sdk.ResourceMetaData, policyId *parse.RoleManagementPolicyId) (*expandedGroupPolicy, error) {
+	assignmentClient := metadata.Client.Policies.RoleManagementPolicyAssignmentClient
+
+	options := rolemanagementpolicyassignment.ListRoleManagementPolicyAssignmentsOperationOptions{
+		Filter: pointer.To(fmt.Sprintf("scopeType eq 'Group' and scopeId eq '%s'", odata.EscapeSingleQuote(policyId.ScopeId))),
+		Expand: &odata.Expand{
+			Relationship: "policy($expand=rules)",
+		},
+	}
+
+	resp, err := assignmentClient.ListRoleManagementPolicyAssignments(ctx, options)
+	if err != nil {
+		return nil, fmt.Errorf("listing policy assignments for group %q: %v", policyId.ScopeId, err)
+	}
+	if resp.Model == nil {
+		return nil, fmt.Errorf("listing policy assignments for group %q: model was nil", policyId.ScopeId)
+	}
+
+	var matched *stable.UnifiedRoleManagementPolicyAssignment
+	for i := range *resp.Model {
+		candidate := (*resp.Model)[i]
+		if pointer.From(candidate.PolicyId) == policyId.ID() {
+			matched = &candidate
+			break
+		}
+		if candidate.Id != nil {
+			if parsed, parseErr := parse.ParseRoleManagementPolicyAssignmentID(*candidate.Id); parseErr == nil {
+				if parse.NewRoleManagementPolicyID(parsed.ScopeType, parsed.ScopeId, parsed.PolicyId).ID() == policyId.ID() {
+					matched = &candidate
+					break
+				}
+			}
+		}
+	}
+
+	if matched == nil {
+		return nil, fmt.Errorf("retrieving %s: expected 1 assignment, got 0", policyId.ID())
+	}
+
+	return finalizeExpandedGroupPolicy(ctx, metadata, *matched)
+}
+
+func finalizeExpandedGroupPolicy(ctx context.Context, metadata sdk.ResourceMetaData, assignment stable.UnifiedRoleManagementPolicyAssignment) (*expandedGroupPolicy, error) {
+	var parsedPolicyID *parse.RoleManagementPolicyId
+	if assignment.Id != nil && *assignment.Id != "" {
+		assignmentId, err := parse.ParseRoleManagementPolicyAssignmentID(*assignment.Id)
+		if err != nil {
+			return nil, fmt.Errorf("parsing policy assignment ID: %v", err)
+		}
+		parsedPolicyID = parse.NewRoleManagementPolicyID(assignmentId.ScopeType, assignmentId.ScopeId, assignmentId.PolicyId)
+	} else if assignment.PolicyId != nil && *assignment.PolicyId != "" {
+		var err error
+		parsedPolicyID, err = parse.ParseRoleManagementPolicyID(*assignment.PolicyId)
+		if err != nil {
+			return nil, fmt.Errorf("parsing policy ID: %v", err)
+		}
+	} else {
+		return nil, fmt.Errorf("policy assignment returned neither id nor policyId")
+	}
+
+	policy := assignment.Policy
+	if policy == nil || policy.Rules == nil {
+		// Fall back to direct expanded policy read if the nested expansion was omitted by Graph.
+		id := stable.NewPolicyRoleManagementPolicyID(parsedPolicyID.ID())
+		policyResp, err := metadata.Client.Policies.RoleManagementPolicyClient.GetRoleManagementPolicy(ctx, id, rolemanagementpolicy.GetRoleManagementPolicyOperationOptions{
+			Expand: &odata.Expand{
+				Relationship: "*",
+			},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("retrieving %s: %v", id, err)
+		}
+		if policyResp.Model == nil {
+			return nil, fmt.Errorf("retrieving %s: API error, model was nil", id)
+		}
+		policy = policyResp.Model
+	}
+
+	assignmentCopy := assignment
+	return &expandedGroupPolicy{
+		PolicyID:   parsedPolicyID,
+		Assignment: &assignmentCopy,
+		Policy:     policy,
+	}, nil
+}
+
+// waitForExpandedGroupPolicy waits until the group's role management policy assignment
+// is available and satisfies predicate (when non-nil), returning immediately on first match.
+func waitForExpandedGroupPolicy(ctx context.Context, metadata sdk.ResourceMetaData, scopeId, roleDefinitionId string, predicate func(*expandedGroupPolicy) bool) (*expandedGroupPolicy, error) {
+	var found *expandedGroupPolicy
+	err := consistency.WaitUntil(ctx, policyPollInitialDelay, policyPollMaxDelay, func(ctx context.Context) (*bool, error) {
+		res, exists, err := fetchExpandedGroupPolicy(ctx, metadata, scopeId, roleDefinitionId)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return pointer.To(false), nil
+		}
+		if predicate != nil && !predicate(res) {
+			return pointer.To(false), nil
+		}
+		found = res
+		return pointer.To(true), nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("waiting for policy assignment for group %q role %q: %v", scopeId, roleDefinitionId, err)
+	}
+	return found, nil
+}
+
+// policyMatchesRules verifies that every rule in intended is reflected in policy.Rules.
+func policyMatchesRules(policy *stable.UnifiedRoleManagementPolicy, intended []stable.UnifiedRoleManagementPolicyRule) bool {
+	if len(intended) == 0 {
+		return true
+	}
+	if policy == nil || policy.Rules == nil {
+		return false
+	}
+
+	actualByID := make(map[string]stable.UnifiedRoleManagementPolicyRule, len(*policy.Rules))
+	for _, r := range *policy.Rules {
+		if id := r.UnifiedRoleManagementPolicyRule().Id; id != nil {
+			actualByID[*id] = r
+		}
+	}
+
+	for _, want := range intended {
+		id := pointer.From(want.UnifiedRoleManagementPolicyRule().Id)
+		got, ok := actualByID[id]
+		if !ok {
+			return false
+		}
+		if !policyRuleMatches(got, want) {
+			return false
+		}
+	}
+	return true
+}
+
+func policyRuleMatches(got, want stable.UnifiedRoleManagementPolicyRule) bool {
+	switch w := want.(type) {
+	case stable.UnifiedRoleManagementPolicyExpirationRule:
+		g, ok := got.(stable.UnifiedRoleManagementPolicyExpirationRule)
+		if !ok {
+			return false
+		}
+		if !w.IsExpirationRequired.IsNull() && g.IsExpirationRequired.GetOrZero() != w.IsExpirationRequired.GetOrZero() {
+			return false
+		}
+		if !w.MaximumDuration.IsNull() && w.MaximumDuration.GetOrZero() != "" && g.MaximumDuration.GetOrZero() != w.MaximumDuration.GetOrZero() {
+			return false
+		}
+		return true
+
+	case stable.UnifiedRoleManagementPolicyEnablementRule:
+		g, ok := got.(stable.UnifiedRoleManagementPolicyEnablementRule)
+		if !ok {
+			return false
+		}
+		return stringSlicesEqualUnordered(pointer.From(g.EnabledRules), pointer.From(w.EnabledRules))
+
+	case stable.UnifiedRoleManagementPolicyApprovalRule:
+		g, ok := got.(stable.UnifiedRoleManagementPolicyApprovalRule)
+		if !ok {
+			return false
+		}
+		if w.Setting == nil {
+			return true
+		}
+		if g.Setting == nil {
+			return false
+		}
+		if !w.Setting.IsApprovalRequired.IsNull() && g.Setting.IsApprovalRequired.GetOrZero() != w.Setting.IsApprovalRequired.GetOrZero() {
+			return false
+		}
+		if w.Setting.ApprovalStages != nil {
+			wantApprovers := flattenSubjectSetKeys(w.Setting.ApprovalStages)
+			gotApprovers := flattenSubjectSetKeys(g.Setting.ApprovalStages)
+			if !stringSlicesEqualUnordered(gotApprovers, wantApprovers) {
+				return false
+			}
+		}
+		return true
+
+	case stable.UnifiedRoleManagementPolicyAuthenticationContextRule:
+		g, ok := got.(stable.UnifiedRoleManagementPolicyAuthenticationContextRule)
+		if !ok {
+			return false
+		}
+		if !w.IsEnabled.IsNull() && g.IsEnabled.GetOrZero() != w.IsEnabled.GetOrZero() {
+			return false
+		}
+		if g.ClaimValue.GetOrZero() != w.ClaimValue.GetOrZero() {
+			return false
+		}
+		return true
+
+	case stable.UnifiedRoleManagementPolicyNotificationRule:
+		g, ok := got.(stable.UnifiedRoleManagementPolicyNotificationRule)
+		if !ok {
+			return false
+		}
+		if !w.IsDefaultRecipientsEnabled.IsNull() && g.IsDefaultRecipientsEnabled.GetOrZero() != w.IsDefaultRecipientsEnabled.GetOrZero() {
+			return false
+		}
+		if !w.NotificationLevel.IsNull() && g.NotificationLevel.GetOrZero() != w.NotificationLevel.GetOrZero() {
+			return false
+		}
+		if !stringSlicesEqualUnordered(pointer.From(g.NotificationRecipients), pointer.From(w.NotificationRecipients)) {
+			return false
+		}
+		return true
+	}
+
+	return true
+}
+
+func flattenSubjectSetKeys(stages *[]stable.UnifiedApprovalStage) []string {
+	if stages == nil || len(*stages) == 0 {
+		return nil
+	}
+	var out []string
+	for _, stage := range *stages {
+		if stage.PrimaryApprovers == nil {
+			continue
+		}
+		for _, approver := range *stage.PrimaryApprovers {
+			switch a := approver.(type) {
+			case stable.SingleUser:
+				out = append(out, "singleUser:"+a.UserId.GetOrZero())
+			case stable.GroupMembers:
+				out = append(out, "groupMembers:"+a.GroupId.GetOrZero())
+			}
+		}
+	}
+	return out
+}
+
+func stringSlicesEqualUnordered(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ac := append([]string(nil), a...)
+	bc := append([]string(nil), b...)
+	sort.Strings(ac)
+	sort.Strings(bc)
+	for i := range ac {
+		if ac[i] != bc[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func findCombinationConfiguration(ctx context.Context, client *authenticationstrengthpolicycombinationconfiguration.AuthenticationStrengthPolicyCombinationConfigurationClient, policyId stable.PolicyAuthenticationStrengthPolicyId, predicate func(stable.AuthenticationCombinationConfiguration) bool) (string, error) {
@@ -101,24 +378,4 @@ func waitForCombinationConfigurationDeletion(ctx context.Context, client *authen
 		}
 		return pointer.To(true), nil
 	})
-}
-
-// getPolicyId reliably fetches the policy ID, waiting for eventual consistency
-func getPolicyId(ctx context.Context, metadata sdk.ResourceMetaData, scopeId, roleDefinitionId string) (*parse.RoleManagementPolicyId, error) {
-	var policyId *parse.RoleManagementPolicyId
-	err := consistency.WaitForUpdate(ctx, func(ctx context.Context) (*bool, error) {
-		id, exists, err := tryGetPolicyId(ctx, metadata, scopeId, roleDefinitionId)
-		if err != nil {
-			return nil, err
-		}
-		if exists {
-			policyId = id
-		}
-		return &exists, nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("waiting for policy assignment to become available: %v", err)
-	}
-
-	return policyId, nil
 }
