@@ -533,3 +533,122 @@ func TestGroupRoleManagementPolicy_ExplicitFalseBooleansEmptyApprovalStagesAndFa
 		t.Fatalf("expected require_ticket_info=true in state, got %q", got)
 	}
 }
+
+func TestGroupRoleManagementPolicy_SharedGroupCacheForMemberAndOwner(t *testing.T) {
+	groupID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	memberPolicyID := fmt.Sprintf("Group_%s_11111111-1111-1111-1111-111111111111", groupID)
+	ownerPolicyID := fmt.Sprintf("Group_%s_22222222-2222-2222-2222-222222222222", groupID)
+	approverUser := "44444444-4444-4444-4444-444444444444"
+	approverGroup := "55555555-5555-5555-5555-555555555555"
+
+	var listCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/v1.0/policies/roleManagementPolicyAssignments" {
+			listCalls.Add(1)
+			if got := r.URL.Query().Get("$expand"); got != "policy($expand=rules)" {
+				t.Errorf("expected $expand=policy($expand=rules), got %q", got)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"value": []map[string]interface{}{
+					{
+						"id":               memberPolicyID + "_member",
+						"policyId":         memberPolicyID,
+						"roleDefinitionId": "member",
+						"scopeId":          groupID,
+						"scopeType":        "Group",
+						"policy": map[string]interface{}{
+							"id":          memberPolicyID,
+							"displayName": "Member Policy",
+							"description": "Group Member Policy",
+							"scopeId":     groupID,
+							"scopeType":   "Group",
+							"rules":       makeMockPolicyRulesJSON(false, "PT4H", approverUser, approverGroup),
+						},
+					},
+					{
+						"id":               ownerPolicyID + "_owner",
+						"policyId":         ownerPolicyID,
+						"roleDefinitionId": "owner",
+						"scopeId":          groupID,
+						"scopeType":        "Group",
+						"policy": map[string]interface{}{
+							"id":          ownerPolicyID,
+							"displayName": "Owner Policy",
+							"description": "Group Owner Policy",
+							"scopeId":     groupID,
+							"scopeType":   "Group",
+							"rules":       makeMockPolicyRulesJSON(true, "PT8H", approverUser, approverGroup),
+						},
+					},
+				},
+			})
+			return
+		}
+		t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	wrapper := sdk.NewResourceWrapper(GroupRoleManagementPolicyResource{})
+	res, err := wrapper.Resource()
+	if err != nil {
+		t.Fatalf("wrapping resource: %v", err)
+	}
+
+	meta := buildMockPoliciesClient(t, srv, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Concurrent reads for both member and owner policies on the same group must coalesce into 1 Graph call.
+	var wg sync.WaitGroup
+	results := make([]*schema.ResourceData, 2)
+	roles := []struct {
+		roleID   string
+		policyID string
+	}{
+		{roleID: "member", policyID: memberPolicyID},
+		{roleID: "owner", policyID: ownerPolicyID},
+	}
+
+	for i, tc := range roles {
+		wg.Add(1)
+		go func(idx int, roleID, policyID string) {
+			defer wg.Done()
+			d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+				"group_id": groupID,
+				"role_id":  roleID,
+			})
+			d.SetId(policyID)
+			if diags := res.ReadContext(ctx, d, meta); diags.HasError() {
+				t.Errorf("Read(%s) failed: %v", roleID, diags)
+			}
+			results[idx] = d
+		}(i, tc.roleID, tc.policyID)
+	}
+	wg.Wait()
+
+	if got := listCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced Graph call for member+owner policy reads on same group, got %d", got)
+	}
+	if got := results[0].Get("activation_rules.0.maximum_duration").(string); got != "PT4H" {
+		t.Fatalf("member policy maximum_duration = %q, want PT4H", got)
+	}
+	if got := results[1].Get("activation_rules.0.maximum_duration").(string); got != "PT8H" {
+		t.Fatalf("owner policy maximum_duration = %q, want PT8H", got)
+	}
+
+	// Invalidation forces a fresh fetch on the next read.
+	meta.Policies.GroupPolicyCache.Invalidate(groupID)
+	d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"group_id": groupID,
+		"role_id":  "member",
+	})
+	d.SetId(memberPolicyID)
+	if diags := res.ReadContext(ctx, d, meta); diags.HasError() {
+		t.Fatalf("Read after invalidate failed: %v", diags)
+	}
+	if got := listCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 Graph calls after invalidation, got %d", got)
+	}
+}

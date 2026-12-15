@@ -72,9 +72,15 @@ func (r GroupRoleManagementPolicyDataSource) Read() sdk.ResourceFunc {
 				return fmt.Errorf("decoding: %+v", err)
 			}
 
-			resolved, err := waitForExpandedGroupPolicy(ctx, metadata, model.GroupId, model.RoleId, nil)
+			resolved, exists, err := fetchExpandedGroupPolicyCached(ctx, metadata, model.GroupId, model.RoleId)
 			if err != nil {
 				return fmt.Errorf("determining Policy ID: %v", err)
+			}
+			if !exists {
+				resolved, err = waitForExpandedGroupPolicy(ctx, metadata, model.GroupId, model.RoleId, nil)
+				if err != nil {
+					return fmt.Errorf("determining Policy ID: %v", err)
+				}
 			}
 
 			id := stable.NewPolicyRoleManagementPolicyID(resolved.PolicyID.ID())

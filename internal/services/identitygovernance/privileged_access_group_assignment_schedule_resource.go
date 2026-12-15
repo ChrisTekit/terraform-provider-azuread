@@ -508,6 +508,7 @@ func revokeAndVerifyAssignmentSchedule(
 func listAssignmentSchedulesByPrincipal(ctx context.Context, client *privilegedaccessgroupassignmentschedule.PrivilegedAccessGroupAssignmentScheduleClient, principalId string) (map[string]stable.PrivilegedAccessGroupAssignmentSchedule, error) {
 	options := privilegedaccessgroupassignmentschedule.ListPrivilegedAccessGroupAssignmentSchedulesOperationOptions{
 		Filter: pointer.To(fmt.Sprintf("principalId eq '%s'", odata.EscapeSingleQuote(principalId))),
+		Select: &[]string{"id", "groupId", "principalId", "accessId", "status", "scheduleInfo"},
 	}
 	resp, err := client.ListPrivilegedAccessGroupAssignmentSchedules(ctx, options)
 	if err != nil {

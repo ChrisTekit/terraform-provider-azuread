@@ -499,6 +499,7 @@ func revokeAndVerifyEligibilitySchedule(
 func listEligibilitySchedulesByPrincipal(ctx context.Context, client *privilegedaccessgroupeligibilityschedule.PrivilegedAccessGroupEligibilityScheduleClient, principalId string) (map[string]stable.PrivilegedAccessGroupEligibilitySchedule, error) {
 	options := privilegedaccessgroupeligibilityschedule.ListPrivilegedAccessGroupEligibilitySchedulesOperationOptions{
 		Filter: pointer.To(fmt.Sprintf("principalId eq '%s'", odata.EscapeSingleQuote(principalId))),
+		Select: &[]string{"id", "groupId", "principalId", "accessId", "status", "scheduleInfo"},
 	}
 	resp, err := client.ListPrivilegedAccessGroupEligibilitySchedules(ctx, options)
 	if err != nil {

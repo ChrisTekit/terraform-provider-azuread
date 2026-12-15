@@ -7,13 +7,19 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"strings"
 
 	"github.com/hashicorp/go-azure-helpers/lang/pointer"
 	"github.com/hashicorp/go-azure-helpers/lang/response"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/common-types/beta"
 	groupBeta "github.com/hashicorp/go-azure-sdk/microsoft-graph/groups/beta/group"
 	memberBeta "github.com/hashicorp/go-azure-sdk/microsoft-graph/groups/beta/member"
+	memberofBeta "github.com/hashicorp/go-azure-sdk/microsoft-graph/groups/beta/memberof"
+	ownerBeta "github.com/hashicorp/go-azure-sdk/microsoft-graph/groups/beta/owner"
+	transitivememberBeta "github.com/hashicorp/go-azure-sdk/microsoft-graph/groups/beta/transitivemember"
 )
+
+const groupDirectoryObjectPageSize int64 = 999
 
 func groupDefaultMailNickname() string {
 	charSet := "0123456789abcdef"
@@ -72,23 +78,105 @@ func groupGetAdditional(ctx context.Context, client *groupBeta.GroupClient, id b
 	return resp.Model, nil
 }
 
+func groupListOwnerIDs(ctx context.Context, client *ownerBeta.OwnerClient, id beta.GroupId) ([]string, error) {
+	options := ownerBeta.ListOwnersOperationOptions{
+		Select: &[]string{"id"},
+		Top:    pointer.To(groupDirectoryObjectPageSize),
+	}
+	resp, err := client.ListOwners(ctx, id, options)
+	if err != nil {
+		return nil, err
+	}
+	owners := make([]string, 0)
+	if resp.Model != nil {
+		for _, o := range *resp.Model {
+			if oid := pointer.From(o.DirectoryObject().Id); oid != "" {
+				owners = append(owners, oid)
+			}
+		}
+	}
+	return owners, nil
+}
+
+func groupListMemberIDs(ctx context.Context, client *memberBeta.MemberClient, id beta.GroupId) ([]string, error) {
+	options := memberBeta.ListMembersOperationOptions{
+		Select: &[]string{"id"},
+		Top:    pointer.To(groupDirectoryObjectPageSize),
+	}
+	resp, err := client.ListMembers(ctx, id, options)
+	if err != nil {
+		return nil, err
+	}
+	members := make([]string, 0)
+	if resp.Model != nil {
+		for _, o := range *resp.Model {
+			if mid := pointer.From(o.DirectoryObject().Id); mid != "" {
+				members = append(members, mid)
+			}
+		}
+	}
+	return members, nil
+}
+
+func groupListTransitiveMemberIDs(ctx context.Context, client *transitivememberBeta.TransitiveMemberClient, id beta.GroupId) ([]string, error) {
+	options := transitivememberBeta.ListTransitiveMembersOperationOptions{
+		Select: &[]string{"id"},
+		Top:    pointer.To(groupDirectoryObjectPageSize),
+	}
+	resp, err := client.ListTransitiveMembers(ctx, id, options)
+	if err != nil {
+		return nil, err
+	}
+	members := make([]string, 0)
+	if resp.Model != nil {
+		for _, o := range *resp.Model {
+			if mid := pointer.From(o.DirectoryObject().Id); mid != "" {
+				members = append(members, mid)
+			}
+		}
+	}
+	return members, nil
+}
+
+func groupListAdministrativeUnitIDs(ctx context.Context, client *memberofBeta.MemberOfClient, id beta.GroupId) ([]string, error) {
+	options := memberofBeta.ListMemberOfsOperationOptions{
+		Select: &[]string{"id"},
+		Top:    pointer.To(groupDirectoryObjectPageSize),
+	}
+	resp, err := client.ListMemberOfs(ctx, id, options)
+	if err != nil {
+		return nil, err
+	}
+	auIDs := make([]string, 0)
+	if resp.Model != nil {
+		for _, obj := range *resp.Model {
+			if _, ok := obj.(beta.AdministrativeUnit); ok {
+				if aid := pointer.From(obj.DirectoryObject().Id); aid != "" {
+					auIDs = append(auIDs, aid)
+				}
+			}
+		}
+	}
+	return auIDs, nil
+}
+
 func groupGetMember(ctx context.Context, client *memberBeta.MemberClient, id beta.GroupIdMemberId) (*beta.DirectoryObject, error) {
 	options := memberBeta.ListMembersOperationOptions{
 		Filter: pointer.To(fmt.Sprintf("id eq '%s'", id.DirectoryObjectId)),
+		Select: &[]string{"id"},
 	}
 
 	resp, err := client.ListMembers(ctx, beta.NewGroupID(id.GroupId), options)
 	if err != nil {
 		if response.WasNotFound(resp.HttpResponse) {
 			return nil, nil
-		} else {
-			return nil, err
 		}
+		return nil, err
 	}
 
 	if resp.Model != nil {
 		for _, member := range *resp.Model {
-			if member.DirectoryObject().Id != nil && *member.DirectoryObject().Id == id.DirectoryObjectId {
+			if member.DirectoryObject().Id != nil && strings.EqualFold(*member.DirectoryObject().Id, id.DirectoryObjectId) {
 				return &member, nil
 			}
 		}

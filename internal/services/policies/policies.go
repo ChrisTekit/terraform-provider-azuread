@@ -76,6 +76,56 @@ func fetchExpandedGroupPolicy(ctx context.Context, metadata sdk.ResourceMetaData
 	return result, true, nil
 }
 
+// fetchExpandedGroupPolicyCached resolves a group's role management policy using
+// the provider-local GroupPolicyCache (listing all role assignments for the group
+// once with $expand=policy($expand=rules) so member + owner + data-source reads
+// share a single Graph call). Unexpected absence falls back to a direct uncached lookup.
+func fetchExpandedGroupPolicyCached(ctx context.Context, metadata sdk.ResourceMetaData, scopeId, roleDefinitionId string) (*expandedGroupPolicy, bool, error) {
+	cache := metadata.Client.Policies.GroupPolicyCache
+	if cache == nil {
+		return fetchExpandedGroupPolicy(ctx, metadata, scopeId, roleDefinitionId)
+	}
+
+	assignmentClient := metadata.Client.Policies.RoleManagementPolicyAssignmentClient
+	cached, found, err := cache.Get(ctx, scopeId, roleDefinitionId, func(ctx context.Context) (map[string]stable.UnifiedRoleManagementPolicyAssignment, error) {
+		options := rolemanagementpolicyassignment.ListRoleManagementPolicyAssignmentsOperationOptions{
+			Filter: pointer.To(fmt.Sprintf("scopeType eq 'Group' and scopeId eq '%s'", odata.EscapeSingleQuote(scopeId))),
+			Expand: &odata.Expand{
+				Relationship: "policy($expand=rules)",
+			},
+		}
+		resp, listErr := assignmentClient.ListRoleManagementPolicyAssignments(ctx, options)
+		if listErr != nil {
+			return nil, fmt.Errorf("could not list existing policy assignments: %v", listErr)
+		}
+		if resp.Model == nil {
+			return nil, fmt.Errorf("could not list existing policy assignments: model was nil")
+		}
+		byRole := make(map[string]stable.UnifiedRoleManagementPolicyAssignment, len(*resp.Model))
+		for _, a := range *resp.Model {
+			if !strings.EqualFold(a.ScopeId, scopeId) {
+				continue
+			}
+			if role := a.RoleDefinitionId.GetOrZero(); role != "" {
+				byRole[role] = a
+			}
+		}
+		return byRole, nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if !found {
+		return fetchExpandedGroupPolicy(ctx, metadata, scopeId, roleDefinitionId)
+	}
+
+	result, err := finalizeExpandedGroupPolicy(ctx, metadata, cached)
+	if err != nil {
+		return nil, false, err
+	}
+	return result, true, nil
+}
+
 // fetchExpandedGroupPolicyByPolicyID resolves a group role management policy when
 // the role_id is unknown (e.g., terraform import) by listing the group's assignments
 // with nested policy/rules expansion and matching the exact policy ID.

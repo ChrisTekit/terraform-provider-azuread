@@ -353,11 +353,15 @@ func (r GroupRoleManagementPolicyResource) Create() sdk.ResourceFunc {
 		Timeout: 5 * time.Minute,
 		Func: func(ctx context.Context, metadata sdk.ResourceMetaData) error {
 			client := metadata.Client.Policies.RoleManagementPolicyClient
+			cache := metadata.Client.Policies.GroupPolicyCache
 
 			var model GroupRoleManagementPolicyModel
 			if err := metadata.Decode(&model); err != nil {
 				return fmt.Errorf("decoding: %+v", err)
 			}
+
+			cache.Invalidate(model.GroupId)
+			defer cache.Invalidate(model.GroupId)
 
 			// Fetch the existing policy assignment and rules in a single expanded call
 			// (polling with short backoff only if the group's default policy is not yet provisioned).
@@ -423,14 +427,14 @@ func (r GroupRoleManagementPolicyResource) Read() sdk.ResourceFunc {
 			if resolved == nil {
 				if model.RoleId != "" {
 					var exists bool
-					resolved, exists, err = fetchExpandedGroupPolicy(ctx, metadata, policyId.ScopeId, model.RoleId)
+					resolved, exists, err = fetchExpandedGroupPolicyCached(ctx, metadata, policyId.ScopeId, model.RoleId)
 					if err != nil {
 						return fmt.Errorf("retrieving %s: %v", policyId.ID(), err)
 					}
 					if !exists {
 						return fmt.Errorf("retrieving %s: expected 1 assignment, got 0", policyId.ID())
 					}
-					if resolved.PolicyID.ID() != policyId.ID() {
+					if !strings.EqualFold(resolved.PolicyID.ID(), policyId.ID()) {
 						metadata.SetID(resolved.PolicyID)
 					}
 				} else {
@@ -626,6 +630,7 @@ func (r GroupRoleManagementPolicyResource) Update() sdk.ResourceFunc {
 		Timeout: 5 * time.Minute,
 		Func: func(ctx context.Context, metadata sdk.ResourceMetaData) error {
 			client := metadata.Client.Policies.RoleManagementPolicyClient
+			cache := metadata.Client.Policies.GroupPolicyCache
 
 			policyId, err := parse.ParseRoleManagementPolicyID(metadata.ResourceData.Id())
 			if err != nil {
@@ -636,6 +641,9 @@ func (r GroupRoleManagementPolicyResource) Update() sdk.ResourceFunc {
 			if err = metadata.Decode(&model); err != nil {
 				return fmt.Errorf("decoding: %+v", err)
 			}
+
+			cache.Invalidate(policyId.ScopeId)
+			defer cache.Invalidate(policyId.ScopeId)
 
 			current, exists, err := fetchExpandedGroupPolicy(ctx, metadata, policyId.ScopeId, model.RoleId)
 			if err != nil {

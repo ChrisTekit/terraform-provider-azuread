@@ -133,13 +133,7 @@ func TestPrincipalScheduleCache_LeaderCancellationDoesNotFailWaiter(t *testing.T
 
 	// Wait until waiter joins the in-flight request.
 	for {
-		cache.mu.Lock()
-		w := 0
-		if e := cache.entries["p1"]; e != nil && e.inFlight != nil {
-			w = e.inFlight.waiters
-		}
-		cache.mu.Unlock()
-		if w == 2 {
+		if cache.InFlightWaitersForTesting("p1") == 2 {
 			break
 		}
 		time.Sleep(time.Millisecond)
@@ -163,7 +157,7 @@ func TestPrincipalScheduleCache_LeaderCancellationDoesNotFailWaiter(t *testing.T
 func TestPrincipalScheduleCache_EvictsExpiredEntries(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	cache := NewPrincipalScheduleCache[string](10 * time.Second)
-	cache.now = func() time.Time { return now }
+	cache.SetNowForTesting(func() time.Time { return now })
 
 	_, _, _ = cache.Get(context.Background(), "p1", "s1", func(ctx context.Context) (map[string]string, error) {
 		return map[string]string{"s1": "v1"}, nil
@@ -184,7 +178,7 @@ func TestPrincipalScheduleCache_EvictsExpiredEntries(t *testing.T) {
 func TestPrincipalScheduleCache_ErrorsNotCachedAndTTLExpires(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	cache := NewPrincipalScheduleCache[string](10 * time.Second)
-	cache.now = func() time.Time { return now }
+	cache.SetNowForTesting(func() time.Time { return now })
 
 	// Failed fetch must not be cached.
 	if _, _, err := cache.Get(context.Background(), "p1", "s1", func(ctx context.Context) (map[string]string, error) {

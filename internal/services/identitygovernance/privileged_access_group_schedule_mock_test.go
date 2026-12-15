@@ -103,6 +103,9 @@ func TestPrivilegedAccessGroupAssignmentSchedule_DCS720WorkloadRefresh(t *testin
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules":
 			listByPrincipalCalls.Add(1)
+			if gotSelect := r.URL.Query().Get("$select"); gotSelect != "id,groupId,principalId,accessId,status,scheduleInfo" {
+				t.Errorf("expected $select=id,groupId,principalId,accessId,status,scheduleInfo, got %q", gotSelect)
+			}
 			filter := r.URL.Query().Get("$filter")
 			const prefix = "principalId eq '"
 			if !strings.HasPrefix(filter, prefix) || !strings.HasSuffix(filter, "'") {

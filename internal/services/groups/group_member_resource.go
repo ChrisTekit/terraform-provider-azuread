@@ -25,7 +25,7 @@ import (
 func groupMemberResource() *pluginsdk.Resource {
 	return &pluginsdk.Resource{
 		CreateContext: groupMemberResourceCreate,
-		ReadContext:   groupMemberResourceRead,
+		ReadContext:   groupMemberResourceReadContext,
 		DeleteContext: groupMemberResourceDelete,
 
 		Timeouts: &pluginsdk.ResourceTimeout{
@@ -62,6 +62,7 @@ func groupMemberResource() *pluginsdk.Resource {
 func groupMemberResourceCreate(ctx context.Context, d *pluginsdk.ResourceData, meta interface{}) pluginsdk.Diagnostics {
 	client := meta.(*clients.Client).Groups.GroupClientBeta
 	memberClient := meta.(*clients.Client).Groups.GroupMemberClientBeta
+	cache := meta.(*clients.Client).Groups.GroupMemberIDCache
 
 	id := beta.NewGroupIdMemberID(d.Get("group_object_id").(string), d.Get("member_object_id").(string))
 	groupId := beta.NewGroupID(id.GroupId)
@@ -70,6 +71,9 @@ func groupMemberResourceCreate(ctx context.Context, d *pluginsdk.ResourceData, m
 	tf.LockByName(groupResourceName, id.GroupId)
 	defer tf.UnlockByName(groupResourceName, id.GroupId)
 
+	cache.Invalidate(id.GroupId)
+	defer cache.Invalidate(id.GroupId)
+
 	if resp, err := client.GetGroup(ctx, groupId, groupBeta.DefaultGetGroupOperationOptions()); err != nil {
 		if response.WasNotFound(resp.HttpResponse) {
 			return tf.ErrorDiagPathF(nil, "object_id", "%s was not found", groupId)
@@ -77,17 +81,14 @@ func groupMemberResourceCreate(ctx context.Context, d *pluginsdk.ResourceData, m
 		return tf.ErrorDiagPathF(err, "object_id", "Retrieving %s", groupId)
 	}
 
-	resp, err := memberClient.ListMembers(ctx, groupId, memberBeta.DefaultListMembersOperationOptions())
+	existingMembers, err := groupListMemberIDs(ctx, memberClient, groupId)
 	if err != nil {
 		return tf.ErrorDiagF(err, "Listing existing members for %s", groupId)
 	}
 
-	existingMembers := resp.Model
-	if existingMembers != nil {
-		for _, v := range *existingMembers {
-			if strings.EqualFold(pointer.From(v.DirectoryObject().Id), id.DirectoryObjectId) {
-				return tf.ImportAsExistsDiag("azuread_group_member", resourceId.String())
-			}
+	for _, existingID := range existingMembers {
+		if strings.EqualFold(existingID, id.DirectoryObjectId) {
+			return tf.ImportAsExistsDiag("azuread_group_member", resourceId.String())
 		}
 	}
 
@@ -102,25 +103,54 @@ func groupMemberResourceCreate(ctx context.Context, d *pluginsdk.ResourceData, m
 	}
 
 	d.SetId(resourceId.String())
+	cache.Invalidate(id.GroupId)
 
-	return groupMemberResourceRead(ctx, d, meta)
+	return groupMemberResourceRead(ctx, d, meta, false)
 }
 
-func groupMemberResourceRead(ctx context.Context, d *pluginsdk.ResourceData, meta interface{}) pluginsdk.Diagnostics {
+func groupMemberResourceReadContext(ctx context.Context, d *pluginsdk.ResourceData, meta interface{}) pluginsdk.Diagnostics {
+	return groupMemberResourceRead(ctx, d, meta, true)
+}
+
+func groupMemberResourceRead(ctx context.Context, d *pluginsdk.ResourceData, meta interface{}, useCache bool) pluginsdk.Diagnostics {
 	client := meta.(*clients.Client).Groups.GroupMemberClientBeta
+	cache := meta.(*clients.Client).Groups.GroupMemberIDCache
 
 	resourceId, err := parse.GroupMemberID(d.Id())
 	if err != nil {
 		return tf.ErrorDiagPathF(err, "id", "Parsing Group Member ID %q", d.Id())
 	}
 	id := beta.NewGroupIdMemberID(resourceId.GroupId, resourceId.MemberId)
+	groupId := beta.NewGroupID(id.GroupId)
 
-	if member, err := groupGetMember(ctx, client, id); err != nil {
-		return tf.ErrorDiagF(err, "Retrieving member %q for group with object ID: %q", id.DirectoryObjectId, id.GroupId)
-	} else if member == nil {
-		log.Printf("[DEBUG] %s - removing from state", id)
-		d.SetId("")
-		return nil
+	found := false
+	if useCache && cache != nil {
+		if _, ok, err := cache.Get(ctx, id.GroupId, id.DirectoryObjectId, func(ctx context.Context) (map[string]struct{}, error) {
+			ids, listErr := groupListMemberIDs(ctx, client, groupId)
+			if listErr != nil {
+				return nil, listErr
+			}
+			out := make(map[string]struct{}, len(ids))
+			for _, mid := range ids {
+				out[mid] = struct{}{}
+			}
+			return out, nil
+		}); err == nil && ok {
+			found = true
+		}
+	}
+
+	// Fall back on listing error, or confirm unexpected absence directly before removing from state.
+	if !found {
+		member, err := groupGetMember(ctx, client, id)
+		if err != nil {
+			return tf.ErrorDiagF(err, "Retrieving member %q for group with object ID: %q", id.DirectoryObjectId, id.GroupId)
+		}
+		if member == nil {
+			log.Printf("[DEBUG] %s - removing from state", id)
+			d.SetId("")
+			return nil
+		}
 	}
 
 	tf.Set(d, "group_object_id", id.GroupId)
@@ -131,6 +161,7 @@ func groupMemberResourceRead(ctx context.Context, d *pluginsdk.ResourceData, met
 
 func groupMemberResourceDelete(ctx context.Context, d *pluginsdk.ResourceData, meta interface{}) pluginsdk.Diagnostics {
 	client := meta.(*clients.Client).Groups.GroupMemberClientBeta
+	cache := meta.(*clients.Client).Groups.GroupMemberIDCache
 
 	resourceId, err := parse.GroupMemberID(d.Id())
 	if err != nil {
@@ -141,18 +172,21 @@ func groupMemberResourceDelete(ctx context.Context, d *pluginsdk.ResourceData, m
 	tf.LockByName(groupResourceName, id.GroupId)
 	defer tf.UnlockByName(groupResourceName, id.GroupId)
 
+	cache.Invalidate(id.GroupId)
+	defer cache.Invalidate(id.GroupId)
+
 	if _, err := client.RemoveMemberRef(ctx, id, memberBeta.DefaultRemoveMemberRefOperationOptions()); err != nil {
 		return tf.ErrorDiagF(err, "Removing %s", id)
 	}
 
 	// Wait for membership link to be deleted
-	if err := consistency.WaitForDeletion(ctx, func(ctx context.Context) (*bool, error) {
+	if err := consistency.WaitUntil(ctx, 500*time.Millisecond, 5*time.Second, func(ctx context.Context) (*bool, error) {
 		if member, err := groupGetMember(ctx, client, id); err != nil {
 			return nil, err
 		} else if member == nil {
-			return pointer.To(false), nil
+			return pointer.To(true), nil
 		}
-		return pointer.To(true), nil
+		return pointer.To(false), nil
 	}); err != nil {
 		return tf.ErrorDiagF(err, "Waiting for removal of %s", id)
 	}

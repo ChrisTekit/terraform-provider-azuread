@@ -4,6 +4,7 @@
 package client
 
 import (
+	"github.com/hashicorp/go-azure-sdk/microsoft-graph/common-types/stable"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/policies/stable/authenticationstrengthpolicy"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/policies/stable/authenticationstrengthpolicycombinationconfiguration"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/policies/stable/claimsmappingpolicy"
@@ -18,6 +19,8 @@ type Client struct {
 	ClaimsMappingPolicyClient                                  *claimsmappingpolicy.ClaimsMappingPolicyClient
 	RoleManagementPolicyAssignmentClient                       *rolemanagementpolicyassignment.RoleManagementPolicyAssignmentClient
 	RoleManagementPolicyClient                                 *rolemanagementpolicy.RoleManagementPolicyClient
+
+	GroupPolicyCache *common.ReadCache[stable.UnifiedRoleManagementPolicyAssignment]
 }
 
 func NewClient(o *common.ClientOptions) (*Client, error) {
@@ -57,5 +60,7 @@ func NewClient(o *common.ClientOptions) (*Client, error) {
 		ClaimsMappingPolicyClient:                                  claimsMappingPolicyClient,
 		RoleManagementPolicyAssignmentClient:                       roleManagementPolicyAssignmentClient,
 		RoleManagementPolicyClient:                                 roleManagementPolicyClient,
+
+		GroupPolicyCache: common.NewReadCache[stable.UnifiedRoleManagementPolicyAssignment](common.DefaultReadCacheTTL),
 	}, nil
 }
