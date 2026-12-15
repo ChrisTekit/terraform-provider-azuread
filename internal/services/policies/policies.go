@@ -224,10 +224,10 @@ func policyRuleMatches(got, want stable.UnifiedRoleManagementPolicyRule) bool {
 		if !ok {
 			return false
 		}
-		if !w.IsExpirationRequired.IsNull() && g.IsExpirationRequired.GetOrZero() != w.IsExpirationRequired.GetOrZero() {
+		if w.IsExpirationRequired.IsSet() && g.IsExpirationRequired.GetOrZero() != w.IsExpirationRequired.GetOrZero() {
 			return false
 		}
-		if !w.MaximumDuration.IsNull() && w.MaximumDuration.GetOrZero() != "" && g.MaximumDuration.GetOrZero() != w.MaximumDuration.GetOrZero() {
+		if w.MaximumDuration.IsSet() && w.MaximumDuration.GetOrZero() != "" && g.MaximumDuration.GetOrZero() != w.MaximumDuration.GetOrZero() {
 			return false
 		}
 		return true
@@ -250,7 +250,7 @@ func policyRuleMatches(got, want stable.UnifiedRoleManagementPolicyRule) bool {
 		if g.Setting == nil {
 			return false
 		}
-		if !w.Setting.IsApprovalRequired.IsNull() && g.Setting.IsApprovalRequired.GetOrZero() != w.Setting.IsApprovalRequired.GetOrZero() {
+		if w.Setting.IsApprovalRequired.IsSet() && g.Setting.IsApprovalRequired.GetOrZero() != w.Setting.IsApprovalRequired.GetOrZero() {
 			return false
 		}
 		if w.Setting.ApprovalStages != nil {
@@ -267,7 +267,7 @@ func policyRuleMatches(got, want stable.UnifiedRoleManagementPolicyRule) bool {
 		if !ok {
 			return false
 		}
-		if !w.IsEnabled.IsNull() && g.IsEnabled.GetOrZero() != w.IsEnabled.GetOrZero() {
+		if w.IsEnabled.IsSet() && g.IsEnabled.GetOrZero() != w.IsEnabled.GetOrZero() {
 			return false
 		}
 		if g.ClaimValue.GetOrZero() != w.ClaimValue.GetOrZero() {
@@ -280,10 +280,10 @@ func policyRuleMatches(got, want stable.UnifiedRoleManagementPolicyRule) bool {
 		if !ok {
 			return false
 		}
-		if !w.IsDefaultRecipientsEnabled.IsNull() && g.IsDefaultRecipientsEnabled.GetOrZero() != w.IsDefaultRecipientsEnabled.GetOrZero() {
+		if w.IsDefaultRecipientsEnabled.IsSet() && g.IsDefaultRecipientsEnabled.GetOrZero() != w.IsDefaultRecipientsEnabled.GetOrZero() {
 			return false
 		}
-		if !w.NotificationLevel.IsNull() && g.NotificationLevel.GetOrZero() != w.NotificationLevel.GetOrZero() {
+		if w.NotificationLevel.IsSet() && g.NotificationLevel.GetOrZero() != w.NotificationLevel.GetOrZero() {
 			return false
 		}
 		if !stringSlicesEqualUnordered(pointer.From(g.NotificationRecipients), pointer.From(w.NotificationRecipients)) {

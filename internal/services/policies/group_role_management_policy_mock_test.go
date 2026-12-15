@@ -1,0 +1,374 @@
+// Copyright IBM Corp. 2019, 2026
+// SPDX-License-Identifier: MPL-2.0
+
+package policies
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/go-azure-sdk/sdk/environments"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-provider-azuread/internal/clients"
+	"github.com/hashicorp/terraform-provider-azuread/internal/common"
+	"github.com/hashicorp/terraform-provider-azuread/internal/sdk"
+	policiesclient "github.com/hashicorp/terraform-provider-azuread/internal/services/policies/client"
+)
+
+func buildMockPoliciesClient(t *testing.T, srv *httptest.Server, tr http.RoundTripper) *clients.Client {
+	t.Helper()
+	if tr == nil {
+		tr = common.NewThrottlingTransport(srv.Client().Transport, common.ThrottlingTransportOptions{
+			MaxConcurrency: 10,
+			MinConcurrency: 1,
+			MaxJitter:      0,
+		})
+	}
+	opts := &common.ClientOptions{
+		Environment: environments.Environment{
+			MicrosoftGraph: environments.NewApiEndpoint("MicrosoftGraph", srv.URL, nil),
+		},
+		TenantID:  "00000000-0000-0000-0000-000000000001",
+		Transport: tr,
+	}
+	pc, err := policiesclient.NewClient(opts)
+	if err != nil {
+		t.Fatalf("building policies client: %v", err)
+	}
+	return &clients.Client{
+		TenantID: opts.TenantID,
+		Policies: pc,
+	}
+}
+
+func makeMockPolicyRulesJSON(requireApproval bool, maxDuration string, approverUserID string, approverGroupID string) []map[string]interface{} {
+	return []map[string]interface{}{
+		{
+			"@odata.type": "#microsoft.graph.unifiedRoleManagementPolicyApprovalRule",
+			"id":          "Approval_EndUser_Assignment",
+			"target":      map[string]interface{}{"caller": "EndUser", "operations": []string{"All"}, "level": "Assignment"},
+			"setting": map[string]interface{}{
+				"isApprovalRequired": requireApproval,
+				"approvalStages": []map[string]interface{}{
+					{
+						"primaryApprovers": []map[string]interface{}{
+							{"@odata.type": "#microsoft.graph.singleUser", "userId": approverUserID},
+							{"@odata.type": "#microsoft.graph.groupMembers", "groupId": approverGroupID},
+						},
+					},
+				},
+			},
+		},
+		{
+			"@odata.type": "#microsoft.graph.unifiedRoleManagementPolicyAuthenticationContextRule",
+			"id":          "AuthenticationContext_EndUser_Assignment",
+			"isEnabled":   true,
+			"claimValue":  "c1",
+		},
+		{
+			"@odata.type":  "#microsoft.graph.unifiedRoleManagementPolicyEnablementRule",
+			"id":           "Enablement_Admin_Assignment",
+			"enabledRules": []string{"Justification"},
+		},
+		{
+			"@odata.type":  "#microsoft.graph.unifiedRoleManagementPolicyEnablementRule",
+			"id":           "Enablement_EndUser_Assignment",
+			"enabledRules": []string{"MultiFactorAuthentication", "Justification", "Ticketing"},
+		},
+		{
+			"@odata.type":          "#microsoft.graph.unifiedRoleManagementPolicyExpirationRule",
+			"id":                   "Expiration_Admin_Eligibility",
+			"isExpirationRequired": true,
+			"maximumDuration":      "P365D",
+		},
+		{
+			"@odata.type":          "#microsoft.graph.unifiedRoleManagementPolicyExpirationRule",
+			"id":                   "Expiration_Admin_Assignment",
+			"isExpirationRequired": false,
+			"maximumDuration":      "P180D",
+		},
+		{
+			"@odata.type":          "#microsoft.graph.unifiedRoleManagementPolicyExpirationRule",
+			"id":                   "Expiration_EndUser_Assignment",
+			"isExpirationRequired": true,
+			"maximumDuration":      maxDuration,
+		},
+		{
+			"@odata.type":                "#microsoft.graph.unifiedRoleManagementPolicyNotificationRule",
+			"id":                         "Notification_Admin_Admin_Assignment",
+			"isDefaultRecipientsEnabled": true,
+			"notificationLevel":          "All",
+			"notificationRecipients":     []string{"sec@example.com"},
+		},
+	}
+}
+
+func TestGroupRoleManagementPolicy_SingleCallExpandedReadAndSelfHealingID(t *testing.T) {
+	groupID := "11111111-1111-1111-1111-111111111111"
+	oldPolicyGUID := "22222222-2222-2222-2222-222222222222"
+	newPolicyGUID := "33333333-3333-3333-3333-333333333333"
+	approverUser := "44444444-4444-4444-4444-444444444444"
+	approverGroup := "55555555-5555-5555-5555-555555555555"
+
+	oldFullID := fmt.Sprintf("Group_%s_%s", groupID, oldPolicyGUID)
+	newFullID := fmt.Sprintf("Group_%s_%s", groupID, newPolicyGUID)
+
+	var listCalls, getPolicyCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/policies/roleManagementPolicyAssignments":
+			listCalls.Add(1)
+			if got := r.URL.Query().Get("$expand"); got != "policy($expand=rules)" {
+				t.Errorf("expected $expand=policy($expand=rules), got %q", got)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"value": []map[string]interface{}{
+					{
+						"id":               fmt.Sprintf("Group_%s_%s_member", groupID, newPolicyGUID),
+						"policyId":         newFullID,
+						"roleDefinitionId": "member",
+						"scopeId":          groupID,
+						"scopeType":        "Group",
+						"policy": map[string]interface{}{
+							"id":          newFullID,
+							"displayName": "Group",
+							"description": "Group Policy",
+							"scopeId":     groupID,
+							"scopeType":   "Group",
+							"rules":       makeMockPolicyRulesJSON(true, "PT8H", approverUser, approverGroup),
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1.0/policies/roleManagementPolicies/"):
+			getPolicyCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	wrapper := sdk.NewResourceWrapper(GroupRoleManagementPolicyResource{})
+	res, err := wrapper.Resource()
+	if err != nil {
+		t.Fatalf("wrapping resource: %v", err)
+	}
+
+	d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"group_id": groupID,
+		"role_id":  "member",
+	})
+	d.SetId(oldFullID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	diags := res.ReadContext(ctx, d, buildMockPoliciesClient(t, srv, nil))
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", diags)
+	}
+
+	if listCalls.Load() != 1 || getPolicyCalls.Load() != 0 {
+		t.Fatalf("expected exactly 1 assignment list call and 0 policy GET calls; got list=%d get=%d", listCalls.Load(), getPolicyCalls.Load())
+	}
+	if d.Id() != newFullID {
+		t.Fatalf("expected self-healed policy ID %q, got %q", newFullID, d.Id())
+	}
+	if got := d.Get("activation_rules.0.require_approval").(bool); !got {
+		t.Fatalf("expected require_approval=true")
+	}
+	if got := d.Get("activation_rules.0.maximum_duration").(string); got != "PT8H" {
+		t.Fatalf("expected maximum_duration=PT8H, got %q", got)
+	}
+	if got := d.Get("activation_rules.0.required_conditional_access_authentication_context").(string); got != "c1" {
+		t.Fatalf("expected auth context c1, got %q", got)
+	}
+}
+
+func TestGroupRoleManagementPolicy_ImportMatchesExactPolicyIDWithoutRole(t *testing.T) {
+	groupID := "11111111-1111-1111-1111-111111111111"
+	memberPolicyGUID := "22222222-2222-2222-2222-222222222222"
+	ownerPolicyGUID := "33333333-3333-3333-3333-333333333333"
+	ownerFullID := fmt.Sprintf("Group_%s_%s", groupID, ownerPolicyGUID)
+
+	var listCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		listCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"value": []map[string]interface{}{
+				{
+					"id":               fmt.Sprintf("Group_%s_%s_member", groupID, memberPolicyGUID),
+					"policyId":         fmt.Sprintf("Group_%s_%s", groupID, memberPolicyGUID),
+					"roleDefinitionId": "member",
+					"scopeId":          groupID,
+					"scopeType":        "Group",
+					"policy": map[string]interface{}{
+						"id":        fmt.Sprintf("Group_%s_%s", groupID, memberPolicyGUID),
+						"scopeId":   groupID,
+						"scopeType": "Group",
+						"rules":     makeMockPolicyRulesJSON(false, "PT4H", "44444444-4444-4444-4444-444444444444", "55555555-5555-5555-5555-555555555555"),
+					},
+				},
+				{
+					"id":               fmt.Sprintf("Group_%s_%s_owner", groupID, ownerPolicyGUID),
+					"policyId":         ownerFullID,
+					"roleDefinitionId": "owner",
+					"scopeId":          groupID,
+					"scopeType":        "Group",
+					"policy": map[string]interface{}{
+						"id":        ownerFullID,
+						"scopeId":   groupID,
+						"scopeType": "Group",
+						"rules":     makeMockPolicyRulesJSON(true, "PT2H", "44444444-4444-4444-4444-444444444444", "55555555-5555-5555-5555-555555555555"),
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	wrapper := sdk.NewResourceWrapper(GroupRoleManagementPolicyResource{})
+	res, err := wrapper.Resource()
+	if err != nil {
+		t.Fatalf("wrapping resource: %v", err)
+	}
+
+	// Simulate import: role_id is empty, only ID is set.
+	d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{})
+	d.SetId(ownerFullID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	diags := res.ReadContext(ctx, d, buildMockPoliciesClient(t, srv, nil))
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", diags)
+	}
+	if listCalls.Load() != 1 {
+		t.Fatalf("expected 1 expanded list call on import, got %d", listCalls.Load())
+	}
+	if got := d.Get("role_id").(string); got != "owner" {
+		t.Fatalf("expected imported role_id=owner, got %q", got)
+	}
+	if got := d.Get("activation_rules.0.maximum_duration").(string); got != "PT2H" {
+		t.Fatalf("expected owner policy maximum_duration=PT2H, got %q", got)
+	}
+}
+
+func TestGroupRoleManagementPolicy_CreateUsesThreeCallsAndVerifiesDelayedConsistency(t *testing.T) {
+	groupID := "11111111-1111-1111-1111-111111111111"
+	defaultPolicyGUID := "22222222-2222-2222-2222-222222222222"
+	customPolicyGUID := "33333333-3333-3333-3333-333333333333"
+	approverUser := "44444444-4444-4444-4444-444444444444"
+	approverGroup := "55555555-5555-5555-5555-555555555555"
+
+	var mu sync.Mutex
+	patched := false
+	verifyReadsAfterPatch := 0
+	var totalCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/policies/roleManagementPolicyAssignments":
+			mu.Lock()
+			isPatched := patched
+			if isPatched {
+				verifyReadsAfterPatch++
+			}
+			// Simulate 1 stale read after PATCH before new policy ID & rules become visible.
+			showUpdated := isPatched && verifyReadsAfterPatch >= 2
+			mu.Unlock()
+
+			guid := defaultPolicyGUID
+			maxDur := "PT8H"
+			if showUpdated {
+				guid = customPolicyGUID
+				maxDur = "PT4H"
+			}
+			fullID := fmt.Sprintf("Group_%s_%s", groupID, guid)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"value": []map[string]interface{}{
+					{
+						"id":               fmt.Sprintf("Group_%s_%s_member", groupID, guid),
+						"policyId":         fullID,
+						"roleDefinitionId": "member",
+						"scopeId":          groupID,
+						"scopeType":        "Group",
+						"policy": map[string]interface{}{
+							"id":          fullID,
+							"displayName": "Group",
+							"description": "Group Policy",
+							"scopeId":     groupID,
+							"scopeType":   "Group",
+							"rules":       makeMockPolicyRulesJSON(false, maxDur, approverUser, approverGroup),
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/v1.0/policies/roleManagementPolicies/"):
+			mu.Lock()
+			patched = true
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	wrapper := sdk.NewResourceWrapper(GroupRoleManagementPolicyResource{})
+	res, err := wrapper.Resource()
+	if err != nil {
+		t.Fatalf("wrapping resource: %v", err)
+	}
+
+	d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"group_id": groupID,
+		"role_id":  "member",
+		"activation_rules": []interface{}{
+			map[string]interface{}{
+				"maximum_duration": "PT4H",
+			},
+		},
+	})
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	diags := res.CreateContext(ctx, d, buildMockPoliciesClient(t, srv, nil))
+	elapsed := time.Since(start)
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", diags)
+	}
+
+	// 1 initial expanded lookup + 1 PATCH + 2 verify lookups (1 stale + 1 updated) + 0 post-Create Read calls = 4 calls total.
+	if totalCalls.Load() != 4 {
+		t.Fatalf("expected 4 total calls (with 1 delayed consistency retry and 0 extra Read calls), got %d", totalCalls.Load())
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("expected fast backoff (~500ms), took %v", elapsed)
+	}
+	wantID := fmt.Sprintf("Group_%s_%s", groupID, customPolicyGUID)
+	if d.Id() != wantID {
+		t.Fatalf("expected updated policy ID %q, got %q", wantID, d.Id())
+	}
+	if got := d.Get("activation_rules.0.maximum_duration").(string); got != "PT4H" {
+		t.Fatalf("expected maximum_duration=PT4H, got %q", got)
+	}
+}
