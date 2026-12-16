@@ -802,7 +802,9 @@ func attrConfiguredInRawConfig(d *pluginsdk.ResourceData, path string) (configur
 	if cur.IsNull() || !cur.IsKnown() {
 		return false, true
 	}
-	if cur.Type().IsListType() || cur.Type().IsSetType() || cur.Type().IsTupleType() {
+	// Nested HCL blocks decode as empty lists when omitted; Set attributes (like
+	// additional_recipients) decode as Null when omitted and non-null empty Set when explicitly cleared.
+	if cur.Type().IsListType() || cur.Type().IsTupleType() {
 		return cur.LengthInt() > 0, true
 	}
 	return true, true
@@ -922,8 +924,8 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		}
 		if attrShouldApply(d, isCreate, "eligible_assignment_rules", "eligible_assignment_rules.0.expiration_required") {
 			rule.IsExpirationRequired = nullable.Value(model.EligibleAssignmentRules[0].ExpirationRequired)
-		} else if !hasExisting {
-			rule.IsExpirationRequired = nullable.Value(model.EligibleAssignmentRules[0].ExpirationRequired)
+		} else if !hasExisting || !existingRule.IsExpirationRequired.IsSet() {
+			return nil, fmt.Errorf("existing expiration rule %q is missing or incomplete; refusing to patch without explicit expiration_required", "Expiration_Admin_Eligibility")
 		}
 		if attrShouldApply(d, isCreate, "eligible_assignment_rules", "eligible_assignment_rules.0.expire_after") && model.EligibleAssignmentRules[0].ExpireAfter != "" {
 			rule.MaximumDuration = nullable.Value(model.EligibleAssignmentRules[0].ExpireAfter)
@@ -945,13 +947,19 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 			rule.Target = existingRule.Target
 			existingEnabled = existingRule.EnabledRules
 		}
+		applyMFA := attrShouldApply(d, isCreate, "active_assignment_rules", "active_assignment_rules.0.require_multifactor_authentication")
+		applyJust := attrShouldApply(d, isCreate, "active_assignment_rules", "active_assignment_rules.0.require_justification")
+		applyTicket := attrShouldApply(d, isCreate, "active_assignment_rules", "active_assignment_rules.0.require_ticket_info")
+		if !(applyMFA && applyJust && applyTicket) && existingEnabled == nil {
+			return nil, fmt.Errorf("existing enablement rule %q is missing or has nil enabledRules; refusing to patch partial enablement controls", "Enablement_Admin_Assignment")
+		}
 		enabledRules := mergeEnablementRules(
 			existingEnabled,
-			attrShouldApply(d, isCreate, "active_assignment_rules", "active_assignment_rules.0.require_multifactor_authentication"),
+			applyMFA,
 			model.ActiveAssignmentRules[0].RequireMultiFactorAuth,
-			attrShouldApply(d, isCreate, "active_assignment_rules", "active_assignment_rules.0.require_justification"),
+			applyJust,
 			model.ActiveAssignmentRules[0].RequireJustification,
-			attrShouldApply(d, isCreate, "active_assignment_rules", "active_assignment_rules.0.require_ticket_info"),
+			applyTicket,
 			model.ActiveAssignmentRules[0].RequireTicketInfo,
 		)
 		rule.EnabledRules = &enabledRules
@@ -974,8 +982,8 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 		}
 		if attrShouldApply(d, isCreate, "active_assignment_rules", "active_assignment_rules.0.expiration_required") {
 			rule.IsExpirationRequired = nullable.Value(model.ActiveAssignmentRules[0].ExpirationRequired)
-		} else if !hasExisting {
-			rule.IsExpirationRequired = nullable.Value(model.ActiveAssignmentRules[0].ExpirationRequired)
+		} else if !hasExisting || !existingRule.IsExpirationRequired.IsSet() {
+			return nil, fmt.Errorf("existing expiration rule %q is missing or incomplete; refusing to patch without explicit expiration_required", "Expiration_Admin_Assignment")
 		}
 		if attrShouldApply(d, isCreate, "active_assignment_rules", "active_assignment_rules.0.expire_after") && model.ActiveAssignmentRules[0].ExpireAfter != "" {
 			rule.MaximumDuration = nullable.Value(model.ActiveAssignmentRules[0].ExpireAfter)
@@ -992,6 +1000,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 
 		if existingRule, ok := policyRules["Expiration_EndUser_Assignment"].(stable.UnifiedRoleManagementPolicyExpirationRule); ok {
 			rule.Target = existingRule.Target
+			rule.IsExpirationRequired = existingRule.IsExpirationRequired
 		}
 
 		updatedRules = append(updatedRules, rule)
@@ -1013,8 +1022,10 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 			}
 		}
 
-		if attrShouldApply(d, isCreate, "", "activation_rules.0.require_approval") || !hasExisting || existingRule.Setting == nil || !existingRule.Setting.IsApprovalRequired.IsSet() {
+		if attrShouldApply(d, isCreate, "", "activation_rules.0.require_approval") {
 			rule.Setting.IsApprovalRequired = nullable.Value(model.ActivationRules[0].RequireApproval)
+		} else if !hasExisting || existingRule.Setting == nil || !existingRule.Setting.IsApprovalRequired.IsSet() {
+			return nil, fmt.Errorf("existing approval rule %q is missing or incomplete; refusing to patch without explicit require_approval", "Approval_EndUser_Assignment")
 		}
 
 		applyStages := shouldApplyPolicyAttrs(d, isCreate, "", "activation_rules.0.approval_stage")
@@ -1082,13 +1093,19 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 			rule.Target = existingRule.Target
 			existingEnabled = existingRule.EnabledRules
 		}
+		applyMFA := attrShouldApply(d, isCreate, "", "activation_rules.0.require_multifactor_authentication")
+		applyJust := attrShouldApply(d, isCreate, "", "activation_rules.0.require_justification")
+		applyTicket := attrShouldApply(d, isCreate, "", "activation_rules.0.require_ticket_info")
+		if !(applyMFA && applyJust && applyTicket) && existingEnabled == nil {
+			return nil, fmt.Errorf("existing enablement rule %q is missing or has nil enabledRules; refusing to patch partial enablement controls", "Enablement_EndUser_Assignment")
+		}
 		enabledRules := mergeEnablementRules(
 			existingEnabled,
-			attrShouldApply(d, isCreate, "", "activation_rules.0.require_multifactor_authentication"),
+			applyMFA,
 			model.ActivationRules[0].RequireMultiFactorAuth,
-			attrShouldApply(d, isCreate, "", "activation_rules.0.require_justification"),
+			applyJust,
 			model.ActivationRules[0].RequireJustification,
-			attrShouldApply(d, isCreate, "", "activation_rules.0.require_ticket_info"),
+			applyTicket,
 			model.ActivationRules[0].RequireTicketInfo,
 		)
 		rule.EnabledRules = &enabledRules
@@ -1106,6 +1123,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 				policyRules,
 				notif.EligibleAssignments[0].AdminNotifications[0],
 				"Admin",
+				attrShouldApply(d, isCreate, "", "notification_rules.0.eligible_assignments.0.admin_notifications.0.additional_recipients"),
 			))
 		}
 
@@ -1116,6 +1134,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 				policyRules,
 				notif.ActiveAssignments[0].AdminNotifications[0],
 				"Admin",
+				attrShouldApply(d, isCreate, "", "notification_rules.0.active_assignments.0.admin_notifications.0.additional_recipients"),
 			))
 		}
 
@@ -1126,6 +1145,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 				policyRules,
 				notif.EligibleActivations[0].AdminNotifications[0],
 				"Admin",
+				attrShouldApply(d, isCreate, "", "notification_rules.0.eligible_activations.0.admin_notifications.0.additional_recipients"),
 			))
 		}
 
@@ -1136,6 +1156,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 				policyRules,
 				notif.EligibleAssignments[0].ApproverNotifications[0],
 				"Approver",
+				attrShouldApply(d, isCreate, "", "notification_rules.0.eligible_assignments.0.approver_notifications.0.additional_recipients"),
 			))
 		}
 
@@ -1146,6 +1167,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 				policyRules,
 				notif.ActiveAssignments[0].ApproverNotifications[0],
 				"Approver",
+				attrShouldApply(d, isCreate, "", "notification_rules.0.active_assignments.0.approver_notifications.0.additional_recipients"),
 			))
 		}
 
@@ -1157,6 +1179,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 					policyRules,
 					notif.EligibleActivations[0].ApproverNotifications[0],
 					"Approver",
+					attrShouldApply(d, isCreate, "", "notification_rules.0.eligible_activations.0.approver_notifications.0.additional_recipients"),
 				))
 		}
 
@@ -1167,6 +1190,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 				policyRules,
 				notif.EligibleAssignments[0].AssigneeNotifications[0],
 				"Requestor",
+				attrShouldApply(d, isCreate, "", "notification_rules.0.eligible_assignments.0.assignee_notifications.0.additional_recipients"),
 			))
 		}
 
@@ -1177,6 +1201,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 				policyRules,
 				notif.ActiveAssignments[0].AssigneeNotifications[0],
 				"Requestor",
+				attrShouldApply(d, isCreate, "", "notification_rules.0.active_assignments.0.assignee_notifications.0.additional_recipients"),
 			))
 		}
 
@@ -1187,6 +1212,7 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 				policyRules,
 				notif.EligibleActivations[0].AssigneeNotifications[0],
 				"Requestor",
+				attrShouldApply(d, isCreate, "", "notification_rules.0.eligible_activations.0.assignee_notifications.0.additional_recipients"),
 			))
 		}
 	}
@@ -1199,21 +1225,25 @@ func buildPolicyForUpdate(metadata *sdk.ResourceMetaData, policy *stable.Unified
 	}, nil
 }
 
-func expandNotificationSettings(ruleId string, policyRules map[string]stable.UnifiedRoleManagementPolicyRule, data GroupRoleManagementPolicyNotificationSettings, recipientType string) stable.UnifiedRoleManagementPolicyNotificationRule {
-	rule := stable.UnifiedRoleManagementPolicyNotificationRule{
+func expandNotificationSettings(ruleId string, policyRules map[string]stable.UnifiedRoleManagementPolicyRule, data GroupRoleManagementPolicyNotificationSettings, recipientType string, applyRecipients bool) stable.UnifiedRoleManagementPolicyNotificationRule {
+	recipients := data.AdditionalRecipients
+	var target *stable.UnifiedRoleManagementPolicyRuleTarget
+	if existingRule, ok := policyRules[ruleId].(stable.UnifiedRoleManagementPolicyNotificationRule); ok {
+		target = existingRule.Target
+		if !applyRecipients && existingRule.NotificationRecipients != nil {
+			recipients = *existingRule.NotificationRecipients
+		}
+	}
+
+	return stable.UnifiedRoleManagementPolicyNotificationRule{
 		Id:                         pointer.To(ruleId),
 		IsDefaultRecipientsEnabled: nullable.Value(data.DefaultRecipients),
 		NotificationLevel:          nullable.Value(data.NotificationLevel),
-		NotificationRecipients:     pointer.To(data.AdditionalRecipients),
+		NotificationRecipients:     pointer.To(recipients),
 		NotificationType:           nullable.Value("Email"),
 		RecipientType:              nullable.Value(recipientType),
+		Target:                     target,
 	}
-
-	if existingRule, ok := policyRules[ruleId].(stable.UnifiedRoleManagementPolicyNotificationRule); ok {
-		rule.Target = existingRule.Target
-	}
-
-	return rule
 }
 
 func flattenNotificationSettings(rule stable.UnifiedRoleManagementPolicyNotificationRule) GroupRoleManagementPolicyNotificationSettings {

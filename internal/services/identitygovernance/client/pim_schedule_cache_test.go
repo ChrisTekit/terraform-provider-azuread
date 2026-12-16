@@ -132,9 +132,12 @@ func TestPrincipalScheduleCache_LeaderCancellationDoesNotFailWaiter(t *testing.T
 	}()
 
 	// Wait until waiter joins the in-flight request.
+	waitDeadline := time.Now().Add(2 * time.Second)
 	for {
-		if cache.InFlightWaitersForTesting("p1") == 2 {
+		if n := cache.InFlightWaitersForTesting("p1"); n == 2 {
 			break
+		} else if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for 2 in-flight waiters (actual=%d)", n)
 		}
 		time.Sleep(time.Millisecond)
 	}

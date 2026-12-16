@@ -23,7 +23,10 @@ const (
 // cache keyed by canonicalized (lowercase) scope key -> item key -> T.
 //
 // Invariants:
-//   - Only complete, error-free listings are cached.
+//   - Only error-free listings are cached. Some consumers intentionally cache a
+//     bounded prefix (via BoundedODataNextLinkPager) to avoid unbounded pagination
+//     over mega-collections; therefore a cache miss (found=false) is NEVER
+//     authoritative proof of absence.
 //   - Any write calls Invalidate(scopeKey) before and after mutating, advancing
 //     the generation counter so in-flight reads started prior to the write cannot
 //     repopulate or return stale data.

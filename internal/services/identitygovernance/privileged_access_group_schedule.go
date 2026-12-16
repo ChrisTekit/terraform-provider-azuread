@@ -252,6 +252,8 @@ func isTerminalScheduleRequestError(err error) bool {
 
 const recentGrantedRetainWindow = 10 * time.Minute
 
+var errActiveScheduleFound = errors.New("active schedule still present")
+
 // shouldRetainRequestWithoutSchedule reports whether a resource whose live
 // schedule GET returned 404 should remain in Terraform state based on its latest
 // request. Expired schedules, removals, and stale provisioned/granted requests
@@ -464,9 +466,9 @@ func durationMatchesScheduleSpan(durationStr string, startStr, endStr string) bo
 	if !okStart || !okEnd {
 		return false
 	}
-	tolerance := 5 * time.Minute
+	tolerance := 1 * time.Minute
 	if want.years > 0 || want.months > 0 {
-		tolerance = 24 * time.Hour
+		tolerance = 2 * time.Hour
 	}
 
 	absDiff := func(expected time.Time) time.Duration {
@@ -503,6 +505,14 @@ func isScheduleExpired(scheduleInfo *stable.RequestSchedule, now time.Time) bool
 	return ok && !endTime.After(now)
 }
 
+// isScheduleModelComplete reports whether a Graph schedule object carries all
+// identity, relationship, and expiration fields needed to safely populate
+// Terraform state (preventing partial projected responses from clearing ForceNew
+// attributes).
+func isScheduleModelComplete(id, groupId, principalId, accessId string, scheduleInfo *stable.RequestSchedule) bool {
+	return id != "" && groupId != "" && principalId != "" && accessId != "" && scheduleInfo != nil && scheduleInfo.Expiration != nil
+}
+
 // scheduleMatchesModel confirms that the retrieved schedule reflects the intended
 // principal, group, access relationship, status, start date, and expiration pattern
 // rather than merely existing or returning a stale pre-update version.
@@ -510,7 +520,7 @@ func scheduleMatchesModel(scheduleInfo *stable.RequestSchedule, groupId, princip
 	if !strings.EqualFold(groupId, model.GroupId) || !strings.EqualFold(principalId, model.PrincipalId) || accessId != model.AssignmentType {
 		return false
 	}
-	if isInactiveScheduleStatus(status) {
+	if isInactiveScheduleStatus(status) || isPendingScheduleRequestStatus(status) {
 		return false
 	}
 	if scheduleInfo == nil || scheduleInfo.Expiration == nil || scheduleInfo.Expiration.Type == nil {

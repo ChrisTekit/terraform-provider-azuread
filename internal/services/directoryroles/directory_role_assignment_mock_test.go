@@ -213,3 +213,65 @@ func TestDirectoryRoleAssignment_CoalescedCacheFastCreateAndFallback(t *testing.
 		t.Fatalf("expected 2 list calls after cache invalidation, got %d", listCalls.Load())
 	}
 }
+
+// Regression test for Astra M5: Create verification must match directoryScopeId (not just principal & role).
+func TestDirectoryRoleAssignment_CreateVerifiesScope(t *testing.T) {
+	roleID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee99"
+	principalID := "11111111-1111-1111-1111-111111111199"
+	auScope := "/administrativeUnits/99999999-9999-9999-9999-999999999999"
+	createdID := "ScopeCheckId-1"
+
+	var getCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.0/roleManagement/directory/roleAssignments":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":               createdID,
+				"principalId":      principalID,
+				"roleDefinitionId": roleID,
+				"directoryScopeId": auScope,
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/roleManagement/directory/roleAssignments/"+createdID:
+			n := getCalls.Add(1)
+			scope := "/"
+			if n >= 2 {
+				scope = auScope
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":               createdID,
+				"principalId":      principalID,
+				"roleDefinitionId": roleID,
+				"directoryScopeId": scope,
+			})
+
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	res := directoryRoleAssignmentResource()
+	meta := buildMockDirectoryRolesClient(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"role_id":             roleID,
+		"principal_object_id": principalID,
+		"directory_scope_id":  auScope,
+	})
+	if diags := res.CreateContext(ctx, d, meta); diags.HasError() {
+		t.Fatalf("Create failed: %v", diags)
+	}
+	// Call 1 returned mismatched "/" (rejected); calls 2 & 3 returned matching auScope (2 consecutive hits).
+	if getCalls.Load() != 3 {
+		t.Fatalf("expected 3 GETs (1 scope mismatch + 2 consecutive matching scopes), got %d", getCalls.Load())
+	}
+	if got := d.Get("directory_scope_id").(string); got != auScope {
+		t.Fatalf("expected directory_scope_id %q, got %q", auScope, got)
+	}
+}

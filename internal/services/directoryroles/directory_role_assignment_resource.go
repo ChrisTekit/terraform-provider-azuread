@@ -146,7 +146,12 @@ func directoryRoleAssignmentResourceCreate(ctx context.Context, d *pluginsdk.Res
 	cache.Invalidate(directoryRoleAssignmentCacheScope)
 
 	// Verify the role assignment is consistently readable (2 consecutive matches)
-	// with matching principal and role before reusing the verified model directly.
+	// with matching principal, role, and scope before reusing the verified model directly.
+	wantAppScope := appScopeId
+	wantDirScope := directoryScopeId
+	if wantAppScope == "" && wantDirScope == "" {
+		wantDirScope = "/"
+	}
 	var verified *stable.UnifiedRoleAssignment
 	if err := consistency.WaitUntilConsecutive(ctx, 500*time.Millisecond, 5*time.Second, 2, func(ctx context.Context) (*bool, error) {
 		getResp, getErr := client.GetDirectoryRoleAssignment(ctx, id, directoryroleassignment.DefaultGetDirectoryRoleAssignmentOperationOptions())
@@ -160,6 +165,19 @@ func directoryRoleAssignmentResourceCreate(ctx context.Context, d *pluginsdk.Res
 			!strings.EqualFold(getResp.Model.PrincipalId.GetOrZero(), principalId) ||
 			!strings.EqualFold(getResp.Model.RoleDefinitionId.GetOrZero(), roleId) {
 			return pointer.To(false), nil
+		}
+		if wantAppScope != "" {
+			if !strings.EqualFold(getResp.Model.AppScopeId.GetOrZero(), wantAppScope) {
+				return pointer.To(false), nil
+			}
+		} else {
+			gotDirScope := getResp.Model.DirectoryScopeId.GetOrZero()
+			if gotDirScope == "" {
+				gotDirScope = "/"
+			}
+			if !strings.EqualFold(gotDirScope, wantDirScope) {
+				return pointer.To(false), nil
+			}
 		}
 		verified = getResp.Model
 		return pointer.To(true), nil

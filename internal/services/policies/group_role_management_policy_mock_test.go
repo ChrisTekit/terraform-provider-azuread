@@ -1048,3 +1048,216 @@ func TestGroupRoleManagementPolicy_ApprovalAndNotificationCreateAndNoOpSkip(t *t
 		t.Fatalf("expected no-op Create to skip PATCH (total still 1), got %d", patchCalls.Load())
 	}
 }
+
+// Regression tests for Astra final safety audit findings H2 and M2:
+// - H2: Expanded enablement rule with omitted/nil enabledRules triggers direct policy GET fallback;
+//       if the existing rule is still missing/nil, partial enablement update refuses to PATCH.
+// - M2: Updating notification settings while omitting additional_recipients preserves existing recipients.
+func TestGroupRoleManagementPolicy_AstraH2AndM2Regressions(t *testing.T) {
+	groupID := "aaaaaaaa-1111-1111-1111-111111111111"
+	policyGUID := "aaaaaaaa-2222-2222-2222-222222222222"
+	fullID := fmt.Sprintf("Group_%s_%s", groupID, policyGUID)
+	approverUser := "aaaaaaaa-3333-3333-3333-333333333333"
+	approverGroup := "aaaaaaaa-4444-4444-4444-444444444444"
+
+	t.Run("H2: nil enabledRules in expanded response falls back to direct GET and fails closed if still missing", func(t *testing.T) {
+		if expandedPolicyRulesComplete(&stable.UnifiedRoleManagementPolicy{
+			Rules: pointer.To([]stable.UnifiedRoleManagementPolicyRule{
+				stable.UnifiedRoleManagementPolicyEnablementRule{
+					Id:           pointer.To("Enablement_Admin_Assignment"),
+					EnabledRules: nil, // missing!
+				},
+			}),
+		}) {
+			t.Fatalf("expandedPolicyRulesComplete must return false when EnablementRule.EnabledRules is nil")
+		}
+
+		// Direct policy missing Enablement_Admin_Assignment entirely -> partial update MUST fail without PATCH.
+		var patchCalls atomic.Int32
+		var directGetCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/policies/roleManagementPolicyAssignments":
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"value": []map[string]interface{}{
+						{
+							"id":               fullID + "_member",
+							"policyId":         fullID,
+							"roleDefinitionId": "member",
+							"scopeId":          groupID,
+							"scopeType":        "Group",
+							"policy": map[string]interface{}{
+								"id":        fullID,
+								"scopeId":   groupID,
+								"scopeType": "Group",
+								"rules": []map[string]interface{}{
+									{
+										"@odata.type": "#microsoft.graph.unifiedRoleManagementPolicyEnablementRule",
+										"id":          "Enablement_Admin_Assignment",
+										// enabledRules intentionally omitted!
+									},
+								},
+							},
+						},
+					},
+				})
+
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/policies/roleManagementPolicies/"+fullID:
+				directGetCalls.Add(1)
+				// Direct GET also lacks Enablement_Admin_Assignment.
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":        fullID,
+					"scopeId":   groupID,
+					"scopeType": "Group",
+					"rules": []map[string]interface{}{
+						{
+							"@odata.type":          "#microsoft.graph.unifiedRoleManagementPolicyExpirationRule",
+							"id":                   "Expiration_Admin_Assignment",
+							"isExpirationRequired": false,
+							"maximumDuration":      "P180D",
+						},
+					},
+				})
+
+			case r.Method == http.MethodPatch:
+				patchCalls.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+
+			default:
+				t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		wrapper := sdk.NewResourceWrapper(GroupRoleManagementPolicyResource{})
+		res, err := wrapper.Resource()
+		if err != nil {
+			t.Fatalf("wrapping resource: %v", err)
+		}
+		meta := buildMockPoliciesClient(t, srv, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		// Update enabling ONLY require_ticket_info on activation_rules while existing rule is absent -> must fail closed.
+		d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+			"group_id": groupID,
+			"role_id":  "member",
+			"activation_rules": []interface{}{
+				map[string]interface{}{
+					"require_ticket_info": true,
+				},
+			},
+		})
+		d.SetId(fullID)
+		if diags := res.UpdateContext(ctx, d, meta); !diags.HasError() {
+			t.Fatalf("expected Update to fail closed when existing enablement rule is missing")
+		}
+		if directGetCalls.Load() == 0 {
+			t.Fatalf("expected incomplete expanded response to fall back to direct policy GET")
+		}
+		if patchCalls.Load() != 0 {
+			t.Fatalf("must not PATCH when existing enablement controls cannot be preserved; got %d PATCH calls", patchCalls.Load())
+		}
+	})
+
+	t.Run("M2: omitting additional_recipients preserves existing Graph notification recipients", func(t *testing.T) {
+		var mu sync.Mutex
+		liveRules := makeMockPolicyRulesJSON(false, "PT8H", approverUser, approverGroup)
+		var capturedRecipients []string
+		var patchCalls atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/policies/roleManagementPolicyAssignments":
+				mu.Lock()
+				rulesCopy := append([]map[string]interface{}(nil), liveRules...)
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"value": []map[string]interface{}{
+						{
+							"id":               fullID + "_member",
+							"policyId":         fullID,
+							"roleDefinitionId": "member",
+							"scopeId":          groupID,
+							"scopeType":        "Group",
+							"policy": map[string]interface{}{
+								"id":        fullID,
+								"scopeId":   groupID,
+								"scopeType": "Group",
+								"rules":     rulesCopy,
+							},
+						},
+					},
+				})
+
+			case r.Method == http.MethodPatch && r.URL.Path == "/v1.0/policies/roleManagementPolicies/"+fullID:
+				patchCalls.Add(1)
+				var payload struct {
+					Rules []map[string]interface{} `json:"rules"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				mu.Lock()
+				for _, incoming := range payload.Rules {
+					if incoming["id"] == "Notification_Admin_Admin_Assignment" {
+						if recips, ok := incoming["notificationRecipients"].([]interface{}); ok {
+							for _, v := range recips {
+								if s, ok := v.(string); ok {
+									capturedRecipients = append(capturedRecipients, s)
+								}
+							}
+						}
+						liveRules[7] = incoming
+					}
+				}
+				mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+
+			default:
+				t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		wrapper := sdk.NewResourceWrapper(GroupRoleManagementPolicyResource{})
+		res, err := wrapper.Resource()
+		if err != nil {
+			t.Fatalf("wrapping resource: %v", err)
+		}
+		meta := buildMockPoliciesClient(t, srv, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		// Configure notification_level and default_recipients while OMITTING additional_recipients.
+		d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+			"group_id": groupID,
+			"role_id":  "member",
+			"notification_rules": []interface{}{
+				map[string]interface{}{
+					"active_assignments": []interface{}{
+						map[string]interface{}{
+							"admin_notifications": []interface{}{
+								map[string]interface{}{
+									"default_recipients": false,
+									"notification_level": "Critical",
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+		if diags := res.CreateContext(ctx, d, meta); diags.HasError() {
+			t.Fatalf("Create failed: %v", diags)
+		}
+		if patchCalls.Load() != 1 {
+			t.Fatalf("expected 1 PATCH, got %d", patchCalls.Load())
+		}
+		if len(capturedRecipients) != 1 || capturedRecipients[0] != "sec@example.com" {
+			t.Fatalf("expected existing notificationRecipients [sec@example.com] to be preserved, got %v", capturedRecipients)
+		}
+	})
+}

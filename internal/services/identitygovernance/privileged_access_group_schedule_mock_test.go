@@ -2003,3 +2003,301 @@ func TestPrivilegedAccessGroupEligibilitySchedule_SafetyLifecycle(t *testing.T) 
 		t.Fatalf("expected /cancel endpoint to be called for PendingApproval eligibility request")
 	}
 }
+
+// Regression tests for Astra final safety audit findings C2, H3, H4, H5.
+func TestPrivilegedAccessGroupSchedule_AstraAuditRegressions(t *testing.T) {
+	t.Run("C2: transient 404 + Denied adminRemove must reconcile and revoke active schedule", func(t *testing.T) {
+		groupID := makeUUID(201, 1)
+		principalID := makeUUID(202, 1)
+		schedGUID := makeUUID(203, 1)
+		fullID := fmt.Sprintf("%s_member_%s", groupID, schedGUID)
+		deniedRemoveID := makeUUID(204, 1)
+
+		var getCalls atomic.Int32
+		var revoked atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules/"+fullID:
+				n := getCalls.Add(1)
+				if n == 1 || revoked.Load() {
+					// Call 1: transient 404. After adminRemove: genuinely gone.
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":          fullID,
+					"groupId":     groupID,
+					"principalId": principalID,
+					"accessId":    "member",
+					"status":      "Provisioned",
+					"scheduleInfo": map[string]interface{}{
+						"startDateTime": "2026-01-01T00:00:00Z",
+						"expiration":    map[string]interface{}{"type": "noExpiration"},
+					},
+				})
+
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests":
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"value": []map[string]interface{}{
+						{
+							"id":               deniedRemoveID,
+							"action":           "adminRemove",
+							"targetScheduleId": fullID,
+							"createdDateTime":  "2026-12-16T00:00:00Z",
+							"status":           PrivilegedAccessGroupScheduleRequestStatusDenied,
+						},
+					},
+				})
+
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules":
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"value": []interface{}{}})
+
+			case r.Method == http.MethodPost && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests":
+				revoked.Store(true)
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":               makeUUID(205, 1),
+					"action":           "adminRemove",
+					"targetScheduleId": fullID,
+					"status":           "Revoked",
+				})
+
+			default:
+				t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		wrapper := sdk.NewResourceWrapper(PrivilegedAccessGroupAssignmentScheduleResource{})
+		res, err := wrapper.Resource()
+		if err != nil {
+			t.Fatalf("wrapping resource: %v", err)
+		}
+		meta := buildMockIGClient(t, srv, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+			"group_id":             groupID,
+			"principal_id":         principalID,
+			"assignment_type":      "member",
+			"permanent_assignment": true,
+		})
+		d.SetId(fullID)
+
+		if diags := res.DeleteContext(ctx, d, meta); diags.HasError() {
+			t.Fatalf("Delete failed: %v", diags)
+		}
+		if !revoked.Load() {
+			t.Fatalf("expected Delete to detect active schedule after Denied adminRemove and invoke adminRemove")
+		}
+	})
+
+	t.Run("H3: eligibility Create polls request UUID when 201 omits targetScheduleId", func(t *testing.T) {
+		groupID := makeUUID(206, 1)
+		principalID := makeUUID(207, 1)
+		schedGUID := makeUUID(208, 1)
+		fullID := fmt.Sprintf("%s_member_%s", groupID, schedGUID)
+		reqID := makeUUID(209, 1)
+
+		var reqPolls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/eligibilityScheduleRequests":
+				w.WriteHeader(http.StatusCreated)
+				// Omit targetScheduleId on initial 201 response.
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":     reqID,
+					"action": "adminAssign",
+					"status": PrivilegedAccessGroupScheduleRequestStatusPendingScheduleCreation,
+				})
+
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/eligibilityScheduleRequests/"+reqID:
+				if reqPolls.Add(1) == 1 {
+					_ = json.NewEncoder(w).Encode(map[string]interface{}{
+						"id":     reqID,
+						"action": "adminAssign",
+						"status": PrivilegedAccessGroupScheduleRequestStatusPendingScheduleCreation,
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":               reqID,
+					"action":           "adminAssign",
+					"targetScheduleId": fullID,
+					"status":           PrivilegedAccessGroupScheduleRequestStatusProvisioned,
+				})
+
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/eligibilitySchedules/"+fullID:
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":          fullID,
+					"groupId":     groupID,
+					"principalId": principalID,
+					"accessId":    "member",
+					"status":      "Provisioned",
+					"scheduleInfo": map[string]interface{}{
+						"startDateTime": "2026-12-16T00:00:00Z",
+						"expiration":    map[string]interface{}{"type": "noExpiration"},
+					},
+				})
+
+			default:
+				t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		wrapper := sdk.NewResourceWrapper(PrivilegedAccessGroupEligibilityScheduleResource{})
+		res, err := wrapper.Resource()
+		if err != nil {
+			t.Fatalf("wrapping resource: %v", err)
+		}
+		meta := buildMockIGClient(t, srv, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+			"group_id":             groupID,
+			"principal_id":         principalID,
+			"assignment_type":      "member",
+			"permanent_assignment": true,
+		})
+		if diags := res.CreateContext(ctx, d, meta); diags.HasError() {
+			t.Fatalf("Create failed when targetScheduleId arrived via request poll: %v", diags)
+		}
+		if d.Id() != fullID {
+			t.Fatalf("expected resolved schedule ID %q, got %q", fullID, d.Id())
+		}
+	})
+
+	t.Run("H4: partial schedule listing skips cache and incomplete direct GET fails without clearing identity", func(t *testing.T) {
+		groupID := makeUUID(210, 1)
+		principalID := makeUUID(211, 1)
+		schedGUID := makeUUID(212, 1)
+		fullID := fmt.Sprintf("%s_member_%s", groupID, schedGUID)
+
+		var directGetCalls atomic.Int32
+		var directIncomplete atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules":
+				// Incomplete projected item missing principalId/groupId/accessId/scheduleInfo.
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"value": []map[string]interface{}{
+						{"id": fullID, "status": "Provisioned"},
+					},
+				})
+
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules/"+fullID:
+				directGetCalls.Add(1)
+				if directIncomplete.Load() {
+					_ = json.NewEncoder(w).Encode(map[string]interface{}{
+						"id":     fullID,
+						"status": "Provisioned",
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":          fullID,
+					"groupId":     groupID,
+					"principalId": principalID,
+					"accessId":    "member",
+					"status":      "Provisioned",
+					"scheduleInfo": map[string]interface{}{
+						"startDateTime": "2026-12-16T00:00:00Z",
+						"expiration":    map[string]interface{}{"type": "noExpiration"},
+					},
+				})
+
+			default:
+				t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		wrapper := sdk.NewResourceWrapper(PrivilegedAccessGroupAssignmentScheduleResource{})
+		res, err := wrapper.Resource()
+		if err != nil {
+			t.Fatalf("wrapping resource: %v", err)
+		}
+		meta := buildMockIGClient(t, srv, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		// 1. Partial list item is ignored by cache and resolved cleanly via direct GET.
+		d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+			"group_id":             groupID,
+			"principal_id":         principalID,
+			"assignment_type":      "member",
+			"permanent_assignment": true,
+		})
+		d.SetId(fullID)
+		if diags := res.ReadContext(ctx, d, meta); diags.HasError() {
+			t.Fatalf("Read with direct fallback failed: %v", diags)
+		}
+		if directGetCalls.Load() != 1 {
+			t.Fatalf("expected direct GET fallback for incomplete cached item, got %d calls", directGetCalls.Load())
+		}
+		if d.Get("principal_id").(string) != principalID {
+			t.Fatalf("expected principal_id %q preserved, got %q", principalID, d.Get("principal_id"))
+		}
+
+		// 2. If direct GET also returns an incomplete model, Read must fail instead of wiping principal_id.
+		directIncomplete.Store(true)
+		meta.IdentityGovernance.AssignmentScheduleCache.InvalidateAll()
+		d2 := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+			"group_id":             groupID,
+			"principal_id":         principalID,
+			"assignment_type":      "member",
+			"permanent_assignment": true,
+		})
+		d2.SetId(fullID)
+		if diags := res.ReadContext(ctx, d2, meta); !diags.HasError() {
+			t.Fatalf("expected Read to fail when direct GET returns incomplete schedule model")
+		}
+		if d2.Get("principal_id").(string) != principalID {
+			t.Fatalf("incomplete direct GET must not clear principal_id in state; got %q", d2.Get("principal_id"))
+		}
+	})
+
+	t.Run("H5: scheduleMatchesModel rejects PendingProvisioning status and 5-minute duration mismatch", func(t *testing.T) {
+		groupID := makeUUID(213, 1)
+		principalID := makeUUID(214, 1)
+		model := PrivilegedAccessGroupScheduleModel{
+			GroupId:        groupID,
+			PrincipalId:    principalID,
+			AssignmentType: "member",
+			Duration:       "PT55M",
+		}
+		exact55m := &stable.RequestSchedule{
+			StartDateTime: nullable.Value("2026-12-16T10:00:00Z"),
+			Expiration: &stable.ExpirationPattern{
+				Type:        pointer.To(stable.ExpirationPatternType_AfterDateTime),
+				EndDateTime: nullable.Value("2026-12-16T10:55:20Z"), // 20s rounding OK
+			},
+		}
+		wrong60m := &stable.RequestSchedule{
+			StartDateTime: nullable.Value("2026-12-16T10:00:00Z"),
+			Expiration: &stable.ExpirationPattern{
+				Type:        pointer.To(stable.ExpirationPatternType_AfterDateTime),
+				EndDateTime: nullable.Value("2026-12-16T11:00:00Z"), // 5m longer than PT55M
+			},
+		}
+
+		if scheduleMatchesModel(exact55m, groupID, principalID, "member", PrivilegedAccessGroupScheduleRequestStatusPendingProvisioning, model, false, false) {
+			t.Fatalf("scheduleMatchesModel must reject PendingProvisioning status")
+		}
+		if scheduleMatchesModel(wrong60m, groupID, principalID, "member", "Provisioned", model, false, false) {
+			t.Fatalf("scheduleMatchesModel must reject 60m span when PT55M was requested")
+		}
+		if !scheduleMatchesModel(exact55m, groupID, principalID, "member", "Provisioned", model, false, false) {
+			t.Fatalf("scheduleMatchesModel should accept Provisioned schedule within 1m rounding")
+		}
+	})
+}

@@ -499,8 +499,21 @@ func expandedPolicyRulesComplete(policy *stable.UnifiedRoleManagementPolicy) boo
 		return false
 	}
 	for _, rule := range *policy.Rules {
-		if _, isRaw := rule.(stable.RawUnifiedRoleManagementPolicyRuleImpl); isRaw {
+		switch r := rule.(type) {
+		case stable.RawUnifiedRoleManagementPolicyRuleImpl:
 			return false
+		case stable.UnifiedRoleManagementPolicyEnablementRule:
+			if r.EnabledRules == nil {
+				return false
+			}
+		case stable.UnifiedRoleManagementPolicyApprovalRule:
+			if r.Setting == nil || !r.Setting.IsApprovalRequired.IsSet() {
+				return false
+			}
+		case stable.UnifiedRoleManagementPolicyExpirationRule:
+			if !r.IsExpirationRequired.IsSet() {
+				return false
+			}
 		}
 	}
 	return true

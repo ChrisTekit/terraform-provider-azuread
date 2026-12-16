@@ -313,15 +313,23 @@ func TestThrottlingTransport_TwoWaitersCancelFirstNeverStrandsSecond(t *testing.
 
 	// Wait until waiter 1 is queued.
 	b := tr.bucket("pim_role_policies")
-	for {
-		b.mu.Lock()
-		n := len(b.waiters)
-		b.mu.Unlock()
-		if n == 1 {
-			break
+	waitForWaiters := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			b.mu.Lock()
+			n := len(b.waiters)
+			b.mu.Unlock()
+			if n == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %d bucket waiters (actual=%d)", want, n)
+			}
+			time.Sleep(time.Millisecond)
 		}
-		time.Sleep(time.Millisecond)
 	}
+	waitForWaiters(1)
 
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel2()
@@ -335,15 +343,7 @@ func TestThrottlingTransport_TwoWaitersCancelFirstNeverStrandsSecond(t *testing.
 		w2Done <- err
 	}()
 
-	for {
-		b.mu.Lock()
-		n := len(b.waiters)
-		b.mu.Unlock()
-		if n == 2 {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitForWaiters(2)
 
 	// Cancel waiter 1 and release holder simultaneously; waiter 2 MUST complete cleanly.
 	cancel1()
