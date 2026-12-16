@@ -96,6 +96,10 @@ func administrativeUnitRoleMemberResourceCreate(ctx context.Context, d *pluginsd
 		},
 	}
 
+	rootClient := meta.(*clients.Client)
+	rootClient.InvalidateDirectoryRoleAssignmentCache()
+	defer rootClient.InvalidateDirectoryRoleAssignmentCache()
+
 	resp, err := client.CreateAdministrativeUnitScopedRoleMember(ctx, stable.NewDirectoryAdministrativeUnitID(administrativeUnitId), properties, administrativeunitscopedrolemember.DefaultCreateAdministrativeUnitScopedRoleMemberOperationOptions())
 	if err != nil {
 		return tf.ErrorDiagF(err, "Adding role member %q to administrative unit %q", memberId, administrativeUnitId)
@@ -147,6 +151,10 @@ func administrativeUnitRoleMemberResourceDelete(ctx context.Context, d *pluginsd
 	if err != nil {
 		return tf.ErrorDiagPathF(err, "id", "Parsing Administrative Unit Role Member ID %q", d.Id())
 	}
+
+	rootClient := meta.(*clients.Client)
+	rootClient.InvalidateDirectoryRoleAssignmentCache()
+	defer rootClient.InvalidateDirectoryRoleAssignmentCache()
 
 	if _, err = client.DeleteAdministrativeUnitScopedRoleMember(ctx, *id, administrativeunitscopedrolemember.DefaultDeleteAdministrativeUnitScopedRoleMemberOperationOptions()); err != nil {
 		return tf.ErrorDiagF(err, "Removing membership %q from administrative unit ID: %q", id.ScopedRoleMembershipId, id.AdministrativeUnitId)

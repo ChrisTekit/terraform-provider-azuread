@@ -839,6 +839,10 @@ func userResourceDelete(ctx context.Context, d *pluginsdk.ResourceData, meta int
 		return tf.ErrorDiagPathF(err, "id", "Parsing ID")
 	}
 
+	rootClient := meta.(*clients.Client)
+	rootClient.InvalidateCachesForPrincipalDeletion(id.UserId)
+	defer rootClient.InvalidateCachesForPrincipalDeletion(id.UserId)
+
 	if _, err = client.DeleteUser(ctx, *id, user.DefaultDeleteUserOperationOptions()); err != nil {
 		return tf.ErrorDiagPathF(err, "id", "Deleting %s", id)
 	}

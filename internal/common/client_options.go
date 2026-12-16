@@ -30,18 +30,32 @@ type ClientOptions struct {
 	TerraformVersion string
 
 	Authorizer auth.Authorizer
+	Transport  http.RoundTripper
 }
 
 func (o ClientOptions) Configure(c *msgraph.Client) {
 	c.SetAuthorizer(o.Authorizer)
 	c.SetUserAgent(o.userAgent(c.UserAgent))
+	if o.Transport != nil {
+		c.SetTransport(o.Transport)
+	}
 	c.AppendRequestMiddleware(o.requestLogger)
 	c.AppendResponseMiddleware(o.responseLogger)
 }
 
+func debugHTTPLoggingEnabled() bool {
+	for _, env := range []string{"TF_LOG", "TF_LOG_PROVIDER", "TF_LOG_PROVIDER_AZUREAD"} {
+		switch strings.ToUpper(strings.TrimSpace(os.Getenv(env))) {
+		case "TRACE", "DEBUG", "JSON":
+			return true
+		}
+	}
+	return false
+}
+
 func (o ClientOptions) requestLogger(req *http.Request) (*http.Request, error) {
-	if req == nil {
-		return nil, nil
+	if req == nil || !debugHTTPLoggingEnabled() {
+		return req, nil
 	}
 
 	requestId, err := uuid.GenerateUUID()
@@ -78,6 +92,10 @@ Request ID: %s
 }
 
 func (o ClientOptions) responseLogger(req *http.Request, resp *http.Response) (*http.Response, error) {
+	if !debugHTTPLoggingEnabled() {
+		return resp, nil
+	}
+
 	requestId := "UNKNOWN"
 
 	if req != nil {

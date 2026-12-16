@@ -232,6 +232,10 @@ func customDirectoryRoleResourceDelete(ctx context.Context, d *pluginsdk.Resourc
 		return tf.ErrorDiagPathF(err, "id", "Retrieving %s", id)
 	}
 
+	rootClient := meta.(*clients.Client)
+	rootClient.InvalidateDirectoryRoleAssignmentCache()
+	defer rootClient.InvalidateDirectoryRoleAssignmentCache()
+
 	if _, err = client.DeleteDirectoryRoleDefinition(ctx, *id, directoryroledefinition.DefaultDeleteDirectoryRoleDefinitionOperationOptions()); err != nil {
 		return tf.ErrorDiagPathF(err, "id", "Deleting %s", id)
 	}

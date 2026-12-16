@@ -26,6 +26,8 @@ type Client struct {
 	GroupMemberOfClientBeta            *memberofBeta.MemberOfClient
 	GroupOwnerClientBeta               *ownerBeta.OwnerClient
 	GroupTransitiveMemberClientBeta    *transitivememberBeta.TransitiveMemberClient
+
+	GroupMemberIDCache *common.ReadCache[struct{}]
 }
 
 func NewClient(o *common.ClientOptions) (*Client, error) {
@@ -82,5 +84,7 @@ func NewClient(o *common.ClientOptions) (*Client, error) {
 		GroupMemberOfClientBeta:            memberOfClientBeta,
 		GroupOwnerClientBeta:               ownerClientBeta,
 		GroupTransitiveMemberClientBeta:    transitiveMemberClientBeta,
+
+		GroupMemberIDCache: common.NewReadCache[struct{}](common.DefaultReadCacheTTL),
 	}, nil
 }

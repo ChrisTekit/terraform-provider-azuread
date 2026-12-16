@@ -4,6 +4,7 @@
 package client
 
 import (
+	"github.com/hashicorp/go-azure-sdk/microsoft-graph/common-types/stable"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/directoryobjects/stable/directoryobject"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/directoryroles/stable/directoryrole"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/directoryroles/stable/member"
@@ -24,6 +25,8 @@ type Client struct {
 	DirectoryRoleEligibilityScheduleRequestClient *directoryroleeligibilityschedulerequest.DirectoryRoleEligibilityScheduleRequestClient
 	DirectoryRoleMemberClient                     *member.MemberClient
 	DirectoryRoleTemplateClient                   *directoryroletemplate.DirectoryRoleTemplateClient
+
+	DirectoryRoleAssignmentCache *common.ReadCache[stable.UnifiedRoleAssignment]
 }
 
 func NewClient(o *common.ClientOptions) (*Client, error) {
@@ -84,5 +87,7 @@ func NewClient(o *common.ClientOptions) (*Client, error) {
 		DirectoryRoleEligibilityScheduleRequestClient: directoryRoleEligibilityScheduleRequestClient,
 		DirectoryRoleMemberClient:                     directoryRoleMemberClient,
 		DirectoryRoleTemplateClient:                   directoryRoleTemplateClient,
+
+		DirectoryRoleAssignmentCache: common.NewCaseSensitiveItemReadCache[stable.UnifiedRoleAssignment](common.DefaultReadCacheTTL),
 	}, nil
 }

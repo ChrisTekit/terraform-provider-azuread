@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/go-azure-helpers/lang/pointer"
@@ -563,7 +564,10 @@ func servicePrincipalResourceUpdate(ctx context.Context, d *pluginsdk.ResourceDa
 	}
 
 	if d.HasChange("owners") {
-		resp, err := ownerClient.ListOwners(ctx, *id, owner.DefaultListOwnersOperationOptions())
+		resp, err := ownerClient.ListOwners(ctx, *id, owner.ListOwnersOperationOptions{
+			Select: &[]string{"id"},
+			Top:    pointer.To(int64(999)),
+		})
 		if err != nil {
 			return tf.ErrorDiagF(err, "Could not retrieve owners for service principal with object ID: %q", d.Id())
 		}
@@ -624,18 +628,41 @@ func servicePrincipalResourceRead(ctx context.Context, d *pluginsdk.ResourceData
 		return tf.ErrorDiagF(errors.New("model was nil"), "Retrieving %s", id)
 	}
 
-	// Retrieve from beta API to get samlMetadataUrl field
-	options := serviceprincipalBeta.GetServicePrincipalOperationOptions{
-		Select: pointer.To([]string{"samlMetadataUrl"}),
-	}
-	respBeta, err := clientBeta.GetServicePrincipal(ctx, beta.NewServicePrincipalID(id.ServicePrincipalId), options)
-	if err != nil {
-		return tf.ErrorDiagF(err, "Retrieving %s (beta API)", id)
+	// Fetch beta-only samlMetadataUrl and owners concurrently.
+	var (
+		respBeta   serviceprincipalBeta.GetServicePrincipalOperationResponse
+		errBeta    error
+		ownersResp owner.ListOwnersOperationResponse
+		ownersErr  error
+		wg         sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		options := serviceprincipalBeta.GetServicePrincipalOperationOptions{
+			Select: pointer.To([]string{"samlMetadataUrl"}),
+		}
+		respBeta, errBeta = clientBeta.GetServicePrincipal(ctx, beta.NewServicePrincipalID(id.ServicePrincipalId), options)
+	}()
+	go func() {
+		defer wg.Done()
+		ownersResp, ownersErr = ownerClient.ListOwners(ctx, *id, owner.ListOwnersOperationOptions{
+			Select: &[]string{"id"},
+			Top:    pointer.To(int64(999)),
+		})
+	}()
+	wg.Wait()
+
+	if errBeta != nil {
+		return tf.ErrorDiagF(errBeta, "Retrieving %s (beta API)", id)
 	}
 
 	servicePrincipalBeta := respBeta.Model
 	if servicePrincipalBeta == nil {
 		return tf.ErrorDiagF(errors.New("model was nil"), "Retrieving %s (beta API)", id)
+	}
+	if ownersErr != nil {
+		return tf.ErrorDiagPathF(ownersErr, "owners", "Could not retrieve owners for %s", id)
 	}
 
 	servicePrincipalNames := make([]string, 0)
@@ -677,10 +704,8 @@ func servicePrincipalResourceRead(ctx context.Context, d *pluginsdk.ResourceData
 	tf.Set(d, "type", servicePrincipal.ServicePrincipalType.GetOrZero())
 
 	owners := make([]interface{}, 0)
-	if resp, err := ownerClient.ListOwners(ctx, *id, owner.DefaultListOwnersOperationOptions()); err != nil {
-		return tf.ErrorDiagPathF(err, "owners", "Could not retrieve owners for %s", id)
-	} else if resp.Model != nil {
-		for _, obj := range *resp.Model {
+	if ownersResp.Model != nil {
+		for _, obj := range *ownersResp.Model {
 			owners = append(owners, pointer.From(obj.DirectoryObject().Id))
 		}
 	}
@@ -698,6 +723,10 @@ func servicePrincipalResourceDelete(ctx context.Context, d *pluginsdk.ResourceDa
 	}
 
 	useExisting := d.Get("use_existing").(bool)
+
+	rootClient := meta.(*clients.Client)
+	rootClient.InvalidateCachesForPrincipalDeletion(id.ServicePrincipalId)
+	defer rootClient.InvalidateCachesForPrincipalDeletion(id.ServicePrincipalId)
 
 	if _, err = client.DeleteServicePrincipal(ctx, *id, serviceprincipal.DefaultDeleteServicePrincipalOperationOptions()); !useExisting {
 		if err != nil {

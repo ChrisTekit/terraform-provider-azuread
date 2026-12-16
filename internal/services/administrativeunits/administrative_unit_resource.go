@@ -390,6 +390,10 @@ func administrativeUnitResourceDelete(ctx context.Context, d *pluginsdk.Resource
 		return tf.ErrorDiagPathF(err, "id", "Parsing ID")
 	}
 
+	rootClient := meta.(*clients.Client)
+	rootClient.InvalidateDirectoryRoleAssignmentCache()
+	defer rootClient.InvalidateDirectoryRoleAssignmentCache()
+
 	if _, err = clientBeta.DeleteAdministrativeUnit(ctx, beta.NewAdministrativeUnitID(id.AdministrativeUnitId), administrativeunitBeta.DefaultDeleteAdministrativeUnitOperationOptions()); err != nil {
 		return tf.ErrorDiagF(err, "Deleting %s", id)
 	}

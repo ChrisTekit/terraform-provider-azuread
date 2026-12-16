@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/go-azure-helpers/lang/pointer"
@@ -1552,7 +1553,10 @@ func applicationResourceUpdate(ctx context.Context, d *pluginsdk.ResourceData, m
 	}
 
 	if d.HasChange("owners") {
-		resp, err := ownerClient.ListOwners(ctx, *id, owner.DefaultListOwnersOperationOptions())
+		resp, err := ownerClient.ListOwners(ctx, *id, owner.ListOwnersOperationOptions{
+			Select: &[]string{"id"},
+			Top:    pointer.To(int64(999)),
+		})
 		if err != nil {
 			return tf.ErrorDiagF(err, "Could not retrieve owners for application with object ID: %q", id.ApplicationId)
 		}
@@ -1683,18 +1687,42 @@ func applicationResourceRead(ctx context.Context, d *pluginsdk.ResourceData, met
 		tf.Set(d, "password", passwordToSave)
 	}
 
-	// API bug: the v1.0 API does not return the `oauth2RequiredPostResponse` field, so retrieve it using the beta API
+	// Fetch beta-only oauth2RequirePostResponse and owners concurrently.
 	// See https://github.com/microsoftgraph/msgraph-metadata/issues/273
-	respBeta, err := clientBeta.GetApplication(ctx, beta.ApplicationId(*id), applicationBeta.GetApplicationOperationOptions{
-		Select: pointer.To([]string{"oauth2RequirePostResponse"}),
-	})
-	if err != nil {
-		return tf.ErrorDiagF(err, "Retrieving additional properties for %s", id)
+	var (
+		respBeta   applicationBeta.GetApplicationOperationResponse
+		errBeta    error
+		ownersResp owner.ListOwnersOperationResponse
+		ownersErr  error
+		wg         sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		respBeta, errBeta = clientBeta.GetApplication(ctx, beta.ApplicationId(*id), applicationBeta.GetApplicationOperationOptions{
+			Select: pointer.To([]string{"oauth2RequirePostResponse"}),
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		ownersResp, ownersErr = ownerClient.ListOwners(ctx, *id, owner.ListOwnersOperationOptions{
+			Select: &[]string{"id"},
+			Top:    pointer.To(int64(999)),
+		})
+	}()
+	wg.Wait()
+
+	if errBeta != nil {
+		return tf.ErrorDiagF(errBeta, "Retrieving additional properties for %s", id)
 	}
 
 	appBeta := respBeta.Model
 	if appBeta == nil {
 		return tf.ErrorDiagF(errors.New("model was nil"), "Retrieving %s", id)
+	}
+
+	if ownersErr != nil {
+		return tf.ErrorDiagPathF(ownersErr, "owners", "Could not retrieve owners for %s", id)
 	}
 
 	tf.Set(d, "oauth2_post_response_required", pointer.From(appBeta.OAuth2RequirePostResponse))
@@ -1712,10 +1740,8 @@ func applicationResourceRead(ctx context.Context, d *pluginsdk.ResourceData, met
 	tf.Set(d, "prevent_duplicate_names", preventDuplicates)
 
 	owners := make([]interface{}, 0)
-	if resp, err := ownerClient.ListOwners(ctx, *id, owner.DefaultListOwnersOperationOptions()); err != nil {
-		return tf.ErrorDiagPathF(err, "owners", "Could not retrieve owners for %s", id)
-	} else if resp.Model != nil {
-		for _, obj := range *resp.Model {
+	if ownersResp.Model != nil {
+		for _, obj := range *ownersResp.Model {
 			owners = append(owners, pointer.From(obj.DirectoryObject().Id))
 		}
 	}
@@ -1731,6 +1757,10 @@ func applicationResourceDelete(ctx context.Context, d *pluginsdk.ResourceData, m
 	if err != nil {
 		return tf.ErrorDiagPathF(err, "id", "Parsing ID")
 	}
+
+	rootClient := meta.(*clients.Client)
+	rootClient.InvalidateCachesForApplicationDeletion()
+	defer rootClient.InvalidateCachesForApplicationDeletion()
 
 	if _, err = client.DeleteApplication(ctx, *id, application.DefaultDeleteApplicationOperationOptions()); err != nil {
 		return tf.ErrorDiagPathF(err, "id", "deleting %s: %v", id, err)

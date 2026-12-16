@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/go-azure-helpers/lang/pointer"
@@ -22,7 +23,6 @@ import (
 	administrativeunitmemberBeta "github.com/hashicorp/go-azure-sdk/microsoft-graph/directory/beta/administrativeunitmember"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/directoryobjects/stable/directoryobject"
 	groupBeta "github.com/hashicorp/go-azure-sdk/microsoft-graph/groups/beta/group"
-	memberofBeta "github.com/hashicorp/go-azure-sdk/microsoft-graph/groups/beta/memberof"
 	ownerBeta "github.com/hashicorp/go-azure-sdk/microsoft-graph/groups/beta/owner"
 	"github.com/hashicorp/go-azure-sdk/sdk/nullable"
 	"github.com/hashicorp/go-azure-sdk/sdk/odata"
@@ -948,6 +948,12 @@ func groupWithoutMembersResourceUpdate(ctx context.Context, d *pluginsdk.Resourc
 		group.Visibility = nullable.Value(d.Get("visibility").(string))
 	}
 
+	if d.HasChange("dynamic_membership") {
+		rootClient := meta.(*clients.Client)
+		rootClient.InvalidateCachesForGroupMembershipChange(id.GroupId, "")
+		defer rootClient.InvalidateCachesForGroupMembershipChange(id.GroupId, "")
+	}
+
 	if _, err := client.UpdateGroup(ctx, *id, group, groupBeta.DefaultUpdateGroupOperationOptions()); err != nil {
 		return tf.ErrorDiagF(err, "Updating %s", id)
 	}
@@ -1050,7 +1056,10 @@ func groupWithoutMembersResourceUpdate(ctx context.Context, d *pluginsdk.Resourc
 	}
 
 	if v, ok := d.GetOk("owners"); ok && d.HasChange("owners") {
-		resp, err := ownerClient.ListOwners(ctx, *id, ownerBeta.DefaultListOwnersOperationOptions())
+		rootClient := meta.(*clients.Client)
+		rootClient.InvalidateCachesForGroupMembershipChange(id.GroupId, "")
+		defer rootClient.InvalidateCachesForGroupMembershipChange(id.GroupId, "")
+		existingOwners, err := groupListOwnerIDs(ctx, ownerClient, *id)
 		if err != nil {
 			return tf.ErrorDiagF(err, "Could not retrieve members for %s", id)
 		}
@@ -1061,13 +1070,6 @@ func groupWithoutMembersResourceUpdate(ctx context.Context, d *pluginsdk.Resourc
 		desiredOwners := tf.ExpandStringSlice(v.(*pluginsdk.Set).List())
 		if len(desiredOwners) == 0 {
 			desiredOwners = []string{callerId}
-		}
-
-		existingOwners := make([]string, 0)
-		if resp.Model != nil {
-			for _, o := range *resp.Model {
-				existingOwners = append(existingOwners, pointer.From(o.DirectoryObject().Id))
-			}
 		}
 
 		ownersForRemoval := tf.Difference(existingOwners, desiredOwners)
@@ -1092,20 +1094,9 @@ func groupWithoutMembersResourceUpdate(ctx context.Context, d *pluginsdk.Resourc
 	}
 
 	if v := d.Get("administrative_unit_ids"); d.HasChange("administrative_unit_ids") {
-		resp, err := memberOfClient.ListMemberOfs(ctx, *id, memberofBeta.DefaultListMemberOfsOperationOptions())
+		existingAdministrativeUnits, err := groupListAdministrativeUnitIDs(ctx, memberOfClient, *id)
 		if err != nil {
 			return tf.ErrorDiagPathF(err, "administrative_units", "retrieving administrative unit memberships for %s", id)
-		}
-
-		if resp.Model == nil {
-			return tf.ErrorDiagPathF(errors.New("model was nil"), "administrative_units", "retrieving administrative unit memberships for %s", id)
-		}
-
-		var existingAdministrativeUnits []string
-		for _, obj := range *resp.Model {
-			if _, ok := obj.(beta.AdministrativeUnit); ok {
-				existingAdministrativeUnits = append(existingAdministrativeUnits, *obj.DirectoryObject().Id)
-			}
 		}
 
 		desiredAdministrativeUnits := tf.ExpandStringSlice(v.(*pluginsdk.Set).List())
@@ -1238,26 +1229,32 @@ func groupWithoutMembersResourceReadFunc(enableRetries bool) pluginsdk.ReadConte
 		tf.Set(d, "hide_from_address_lists", hideFromAddressLists)
 		tf.Set(d, "hide_from_outlook_clients", hideFromOutlookClients)
 
-		owners := make([]string, 0)
-		if resp, err := ownerClient.ListOwners(ctx, *id, ownerBeta.DefaultListOwnersOperationOptions()); err != nil {
-			return tf.ErrorDiagPathF(err, "owners", "Could not retrieve owners for %s", id)
-		} else if resp.Model != nil {
-			for _, o := range *resp.Model {
-				owners = append(owners, pointer.From(o.DirectoryObject().Id))
-			}
-		}
-		tf.Set(d, "owners", owners)
+		var (
+			owners                []string
+			administrativeUnitIds []string
+			ownersErr             error
+			memberOfErr           error
+		)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			owners, ownersErr = groupListOwnerIDs(ctx, ownerClient, *id)
+		}()
+		go func() {
+			defer wg.Done()
+			administrativeUnitIds, memberOfErr = groupListAdministrativeUnitIDs(ctx, memberOfClient, *id)
+		}()
+		wg.Wait()
 
-		administrativeUnitIds := make([]string, 0)
-		if resp, err := memberOfClient.ListMemberOfs(ctx, *id, memberofBeta.DefaultListMemberOfsOperationOptions()); err != nil {
-			return tf.ErrorDiagPathF(err, "members", "Could not retrieve members for %s", id)
-		} else if resp.Model != nil {
-			for _, obj := range *resp.Model {
-				if _, ok := obj.(beta.AdministrativeUnit); ok {
-					administrativeUnitIds = append(administrativeUnitIds, *obj.DirectoryObject().Id)
-				}
-			}
+		if ownersErr != nil {
+			return tf.ErrorDiagPathF(ownersErr, "owners", "Could not retrieve owners for %s", id)
 		}
+		if memberOfErr != nil {
+			return tf.ErrorDiagPathF(memberOfErr, "members", "Could not retrieve members for %s", id)
+		}
+
+		tf.Set(d, "owners", owners)
 		tf.Set(d, "administrative_unit_ids", administrativeUnitIds)
 
 		preventDuplicates := false
@@ -1286,6 +1283,10 @@ func groupWithoutMembersResourceDelete(ctx context.Context, d *pluginsdk.Resourc
 		}
 		return tf.ErrorDiagPathF(err, "id", "Retrieving %s", id)
 	}
+
+	rootClient := meta.(*clients.Client)
+	rootClient.InvalidateCachesForGroupDeletion(id.GroupId)
+	defer rootClient.InvalidateCachesForGroupDeletion(id.GroupId)
 
 	if _, err = client.DeleteGroup(ctx, *id, groupBeta.DefaultDeleteGroupOperationOptions()); err != nil {
 		return tf.ErrorDiagF(err, "Deleting %s", id)

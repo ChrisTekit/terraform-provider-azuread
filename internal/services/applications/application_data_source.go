@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/go-azure-helpers/lang/pointer"
@@ -619,13 +620,33 @@ func applicationDataSourceRead(ctx context.Context, d *pluginsdk.ResourceData, m
 		tf.Set(d, "terms_of_service_url", app.Info.TermsOfServiceUrl.GetOrZero())
 	}
 
-	// API bug: the v1.0 API does not return the `oauth2RequiredPostResponse` field, so retrieve it using the beta API
+	// Fetch beta-only oauth2RequirePostResponse and owners concurrently.
 	// See https://github.com/microsoftgraph/msgraph-metadata/issues/273
-	respBeta, err := clientBeta.GetApplication(ctx, beta.ApplicationId(id), applicationBeta.GetApplicationOperationOptions{
-		Select: pointer.To([]string{"oauth2RequirePostResponse"}),
-	})
-	if err != nil {
-		return tf.ErrorDiagF(err, "Retrieving additional properties for %s", id)
+	var (
+		respBeta   applicationBeta.GetApplicationOperationResponse
+		errBeta    error
+		ownersResp owner.ListOwnersOperationResponse
+		ownersErr  error
+		wg         sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		respBeta, errBeta = clientBeta.GetApplication(ctx, beta.ApplicationId(id), applicationBeta.GetApplicationOperationOptions{
+			Select: pointer.To([]string{"oauth2RequirePostResponse"}),
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		ownersResp, ownersErr = ownerClient.ListOwners(ctx, id, owner.ListOwnersOperationOptions{
+			Select: &[]string{"id"},
+			Top:    pointer.To(int64(999)),
+		})
+	}()
+	wg.Wait()
+
+	if errBeta != nil {
+		return tf.ErrorDiagF(errBeta, "Retrieving additional properties for %s", id)
 	}
 
 	appBeta := respBeta.Model
@@ -633,12 +654,12 @@ func applicationDataSourceRead(ctx context.Context, d *pluginsdk.ResourceData, m
 		return tf.ErrorDiagF(errors.New("model was nil"), "Retrieving %s", id)
 	}
 
+	if ownersErr != nil {
+		return tf.ErrorDiagPathF(ownersErr, "owners", "Could not retrieve owners for %s", id)
+	}
+
 	tf.Set(d, "oauth2_post_response_required", pointer.From(appBeta.OAuth2RequirePostResponse))
 
-	ownersResp, err := ownerClient.ListOwners(ctx, id, owner.DefaultListOwnersOperationOptions())
-	if err != nil {
-		return tf.ErrorDiagPathF(err, "owners", "Could not retrieve owners for %s", id)
-	}
 	owners := make([]string, 0)
 	if ownersResp.Model != nil {
 		for _, o := range *ownersResp.Model {

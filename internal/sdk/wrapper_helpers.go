@@ -5,6 +5,7 @@ package sdk
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-provider-azuread/internal/clients"
@@ -54,6 +55,7 @@ func runArgs(d *schema.ResourceData, meta interface{}, logger Logger) ResourceMe
 		Logger:                   logger,
 		ResourceData:             d,
 		serializationDebugLogger: NullLogger{},
+		operationValues:          &sync.Map{},
 	}
 
 	return metaData

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/go-azure-helpers/lang/pointer"
@@ -15,9 +16,6 @@ import (
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/common-types/beta"
 	"github.com/hashicorp/go-azure-sdk/microsoft-graph/common-types/stable"
 	groupBeta "github.com/hashicorp/go-azure-sdk/microsoft-graph/groups/beta/group"
-	memberBeta "github.com/hashicorp/go-azure-sdk/microsoft-graph/groups/beta/member"
-	ownerBeta "github.com/hashicorp/go-azure-sdk/microsoft-graph/groups/beta/owner"
-	transitivememberBeta "github.com/hashicorp/go-azure-sdk/microsoft-graph/groups/beta/transitivemember"
 	"github.com/hashicorp/terraform-provider-azuread/internal/clients"
 	"github.com/hashicorp/terraform-provider-azuread/internal/helpers/tf"
 	"github.com/hashicorp/terraform-provider-azuread/internal/helpers/tf/pluginsdk"
@@ -456,42 +454,39 @@ func groupDataSourceRead(ctx context.Context, d *pluginsdk.ResourceData, meta in
 	tf.Set(d, "hide_from_outlook_clients", hideFromOutlookClients)
 
 	includeTransitiveMembers := d.Get("include_transitive_members").(bool)
-	var members *[]string
-	if includeTransitiveMembers {
-		resp, err := transitiveMemberClient.ListTransitiveMembers(ctx, beta.GroupId(id), transitivememberBeta.DefaultListTransitiveMembersOperationOptions())
-		if err != nil {
-			return tf.ErrorDiagF(err, "Could not retrieve transitive group members for group with object ID: %q", d.Id())
+	var (
+		members    []string
+		owners     []string
+		membersErr error
+		ownersErr  error
+	)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if includeTransitiveMembers {
+			members, membersErr = groupListTransitiveMemberIDs(ctx, transitiveMemberClient, beta.GroupId(id))
+		} else {
+			members, membersErr = groupListMemberIDs(ctx, memberClient, beta.GroupId(id))
 		}
-		if resp.Model != nil {
-			transitiveMembers := make([]string, 0)
-			for _, object := range *resp.Model {
-				transitiveMembers = append(transitiveMembers, pointer.From(object.DirectoryObject().Id))
-			}
-			members = &transitiveMembers
-		}
-	} else {
-		resp, err := memberClient.ListMembers(ctx, beta.GroupId(id), memberBeta.DefaultListMembersOperationOptions())
-		if err != nil {
-			return tf.ErrorDiagF(err, "Could not retrieve group members for group with object ID: %q", d.Id())
-		}
-		if resp.Model != nil {
-			directMembers := make([]string, 0)
-			for _, object := range *resp.Model {
-				directMembers = append(directMembers, pointer.From(object.DirectoryObject().Id))
-			}
-			members = &directMembers
-		}
-	}
-	tf.Set(d, "members", members)
+	}()
+	go func() {
+		defer wg.Done()
+		owners, ownersErr = groupListOwnerIDs(ctx, ownerClient, beta.GroupId(id))
+	}()
+	wg.Wait()
 
-	resp, err := ownerClient.ListOwners(ctx, beta.GroupId(id), ownerBeta.DefaultListOwnersOperationOptions())
-	if err != nil {
-		return tf.ErrorDiagF(err, "Could not retrieve group owners for group with object ID: %q", d.Id())
+	if membersErr != nil {
+		if includeTransitiveMembers {
+			return tf.ErrorDiagF(membersErr, "Could not retrieve transitive group members for group with object ID: %q", d.Id())
+		}
+		return tf.ErrorDiagF(membersErr, "Could not retrieve group members for group with object ID: %q", d.Id())
 	}
-	owners := make([]string, 0)
-	for _, object := range *resp.Model {
-		owners = append(owners, pointer.From(object.DirectoryObject().Id))
+	if ownersErr != nil {
+		return tf.ErrorDiagF(ownersErr, "Could not retrieve group owners for group with object ID: %q", d.Id())
 	}
+
+	tf.Set(d, "members", members)
 	tf.Set(d, "owners", owners)
 
 	return nil

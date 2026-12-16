@@ -440,6 +440,9 @@ func (r ApplicationRegistrationResource) Delete() sdk.ResourceFunc {
 				return err
 			}
 
+			metadata.Client.InvalidateCachesForApplicationDeletion()
+			defer metadata.Client.InvalidateCachesForApplicationDeletion()
+
 			if _, err = client.DeleteApplication(ctx, *id, application.DefaultDeleteApplicationOperationOptions()); err != nil {
 				return fmt.Errorf("deleting %s: %+v", id, err)
 			}
