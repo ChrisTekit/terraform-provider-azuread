@@ -65,8 +65,8 @@ github.com/hashicorp/go-azure-helpers/lang/pointer
 github.com/hashicorp/go-azure-helpers/lang/response
 github.com/hashicorp/go-azure-helpers/resourcemanager/features
 github.com/hashicorp/go-azure-helpers/resourcemanager/resourceids
-# github.com/hashicorp/go-azure-sdk/microsoft-graph v0.20261120.1084759
-## explicit; go 1.26.10
+# github.com/hashicorp/go-azure-sdk/microsoft-graph v0.20260212.1143955
+## explicit; go 1.25.5
 github.com/hashicorp/go-azure-sdk/microsoft-graph/administrativeunits/beta/administrativeunit
 github.com/hashicorp/go-azure-sdk/microsoft-graph/applications/beta/application
 github.com/hashicorp/go-azure-sdk/microsoft-graph/applications/beta/federatedidentitycredential
