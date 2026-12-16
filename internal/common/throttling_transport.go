@@ -235,6 +235,11 @@ func (t *ThrottlingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 			if !rewindable || dispatchedAttempts > max429RetryAttempts {
 				return resp, nil
 			}
+			if deadline, ok := ctx.Deadline(); ok && retryAfter > 0 && retryAfter >= time.Until(deadline) {
+				// Sleeping for Retry-After would exceed the caller's deadline; return
+				// the 429 directly instead of burning the remaining timeout.
+				return resp, nil
+			}
 
 			drainAndClose(resp.Body)
 

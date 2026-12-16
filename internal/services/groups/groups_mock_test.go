@@ -435,3 +435,190 @@ func TestGroupResource_UntypedMemberOfFallbackPreservesAdministrativeUnits(t *te
 		t.Fatalf("expected administrative_unit_ids [%s], got %v", auID, aus)
 	}
 }
+
+func TestGroupMemberResource_CreateConsecutiveConfirmAndDuplicateGuard(t *testing.T) {
+	groupID := "11111111-1111-1111-1111-111111111155"
+	memberID := "22222222-2222-2222-2222-222222222255"
+	existingMemberID := "33333333-3333-3333-3333-333333333355"
+
+	var addCalls, memberPollCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/beta/groups/"+groupID:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":              groupID,
+				"displayName":     "Member Test Group",
+				"securityEnabled": true,
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/beta/groups/"+groupID+"/members":
+			filter := r.URL.Query().Get("$filter")
+			if strings.Contains(filter, memberID) {
+				// Simulate replication lag: poll 1 misses, polls 2 & 3 observe the member.
+				if memberPollCalls.Add(1) == 1 {
+					_ = json.NewEncoder(w).Encode(map[string]interface{}{"value": []interface{}{}})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"value": []map[string]interface{}{
+						{"@odata.type": "#microsoft.graph.user", "id": memberID},
+					},
+				})
+				return
+			}
+			// Listing existing members during Create pre-check.
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"value": []map[string]interface{}{
+					{"@odata.type": "#microsoft.graph.user", "id": existingMemberID},
+				},
+			})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/beta/groups/"+groupID+"/members/$ref":
+			addCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	meta := buildMockGroupsClient(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Seed the group member cache with a stale entry to confirm Create invalidates it.
+	_, _, _ = meta.Groups.GroupMemberIDCache.Get(ctx, groupID, "stale", func(context.Context) (map[string]struct{}, error) {
+		return map[string]struct{}{"stale": {}}, nil
+	})
+
+	res := groupMemberResource()
+	d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"group_object_id":  groupID,
+		"member_object_id": memberID,
+	})
+	if diags := res.CreateContext(ctx, d, meta); diags.HasError() {
+		t.Fatalf("groupMember Create failed: %v", diags)
+	}
+
+	wantID := parse.NewGroupMemberID(groupID, memberID).String()
+	if d.Id() != wantID {
+		t.Fatalf("expected ID %q, got %q", wantID, d.Id())
+	}
+	if addCalls.Load() != 1 {
+		t.Fatalf("expected 1 POST /members/$ref, got %d", addCalls.Load())
+	}
+	// Poll 1 missed, polls 2 & 3 confirmed consecutively => 3 total confirmation polls.
+	if memberPollCalls.Load() != 3 {
+		t.Fatalf("expected 3 visibility polls (1 miss + 2 consecutive hits), got %d", memberPollCalls.Load())
+	}
+	if meta.Groups.GroupMemberIDCache.EntryCount() != 0 {
+		t.Fatalf("expected Create to invalidate GroupMemberIDCache, got %d entries", meta.Groups.GroupMemberIDCache.EntryCount())
+	}
+
+	// Duplicate Create for an already-existing member must fail with import-as-exists without POSTing.
+	dDup := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"group_object_id":  groupID,
+		"member_object_id": existingMemberID,
+	})
+	if diags := res.CreateContext(ctx, dDup, meta); !diags.HasError() {
+		t.Fatalf("expected duplicate groupMember Create to return an error")
+	}
+	if addCalls.Load() != 1 {
+		t.Fatalf("duplicate Create must not call POST /members/$ref; got %d calls", addCalls.Load())
+	}
+}
+
+func TestGroupDataSource_ParallelSelectTopRead(t *testing.T) {
+	groupID := "11111111-1111-1111-1111-111111111166"
+	ownerID := "22222222-2222-2222-2222-222222222266"
+	memberID := "33333333-3333-3333-3333-333333333366"
+	transitiveMemberID := "44444444-4444-4444-4444-444444444466"
+
+	var ownersCalls, membersCalls, transitiveCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/beta/groups/"+groupID:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":              groupID,
+				"displayName":     "Data Source Group",
+				"mailEnabled":     false,
+				"mailNickname":    "dsgroup",
+				"securityEnabled": true,
+				"groupTypes":      []string{},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/beta/groups/"+groupID+"/owners":
+			ownersCalls.Add(1)
+			if r.URL.Query().Get("$select") != "id" || r.URL.Query().Get("$top") != "999" {
+				t.Errorf("owners expected $select=id&$top=999, got %q", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"value": []map[string]interface{}{{"@odata.type": "#microsoft.graph.user", "id": ownerID}},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/beta/groups/"+groupID+"/members":
+			membersCalls.Add(1)
+			if r.URL.Query().Get("$select") != "id" || r.URL.Query().Get("$top") != "999" {
+				t.Errorf("members expected $select=id&$top=999, got %q", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"value": []map[string]interface{}{{"@odata.type": "#microsoft.graph.user", "id": memberID}},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/beta/groups/"+groupID+"/transitiveMembers":
+			transitiveCalls.Add(1)
+			if r.URL.Query().Get("$select") != "id" || r.URL.Query().Get("$top") != "999" {
+				t.Errorf("transitiveMembers expected $select=id&$top=999, got %q", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"value": []map[string]interface{}{
+					{"@odata.type": "#microsoft.graph.user", "id": memberID},
+					{"@odata.type": "#microsoft.graph.user", "id": transitiveMemberID},
+				},
+			})
+
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ds := groupDataSource()
+	meta := buildMockGroupsClient(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Direct members mode.
+	d1 := schema.TestResourceDataRaw(t, ds.Schema, map[string]interface{}{
+		"object_id": groupID,
+	})
+	if diags := ds.ReadContext(ctx, d1, meta); diags.HasError() {
+		t.Fatalf("groupDataSource Read (direct) failed: %v", diags)
+	}
+	if ownersCalls.Load() != 1 || membersCalls.Load() != 1 || transitiveCalls.Load() != 0 {
+		t.Fatalf("expected 1 owners / 1 members / 0 transitive calls, got %d/%d/%d", ownersCalls.Load(), membersCalls.Load(), transitiveCalls.Load())
+	}
+	if got := d1.Get("members").([]interface{}); len(got) != 1 || got[0] != memberID {
+		t.Fatalf("unexpected direct members: %v", got)
+	}
+
+	// 2. Transitive members mode.
+	d2 := schema.TestResourceDataRaw(t, ds.Schema, map[string]interface{}{
+		"object_id":                  groupID,
+		"include_transitive_members": true,
+	})
+	if diags := ds.ReadContext(ctx, d2, meta); diags.HasError() {
+		t.Fatalf("groupDataSource Read (transitive) failed: %v", diags)
+	}
+	if ownersCalls.Load() != 2 || membersCalls.Load() != 1 || transitiveCalls.Load() != 1 {
+		t.Fatalf("expected 2 owners / 1 members / 1 transitive calls, got %d/%d/%d", ownersCalls.Load(), membersCalls.Load(), transitiveCalls.Load())
+	}
+	if got := d2.Get("members").([]interface{}); len(got) != 2 {
+		t.Fatalf("expected 2 transitive members, got %v", got)
+	}
+}

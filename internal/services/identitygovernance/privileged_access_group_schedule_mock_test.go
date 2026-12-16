@@ -6,6 +6,7 @@ package identitygovernance
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,7 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/go-azure-helpers/lang/pointer"
+	"github.com/hashicorp/go-azure-sdk/microsoft-graph/common-types/stable"
 	"github.com/hashicorp/go-azure-sdk/sdk/environments"
+	"github.com/hashicorp/go-azure-sdk/sdk/nullable"
+	"github.com/hashicorp/go-azure-sdk/sdk/odata"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 	"github.com/hashicorp/terraform-provider-azuread/internal/clients"
@@ -1435,5 +1440,566 @@ func TestPrivilegedAccessGroupAssignmentSchedule_FinalSafetyAuditRegressions(t *
 	}
 	if dExpired.Id() != "" {
 		t.Fatalf("expected expired ScheduleCreated schedule to be marked gone, got ID %q", dExpired.Id())
+	}
+}
+
+func TestShouldRetainRequestWithoutSchedule(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	adminAssign := stable.ScheduleRequestActions_AdminAssign
+	adminRemove := stable.ScheduleRequestActions_AdminRemove
+	selfDeactivate := stable.ScheduleRequestActions_SelfDeactivate
+
+	pastSchedule := &stable.RequestSchedule{
+		StartDateTime: nullable.Value("2026-12-16T10:00:00Z"),
+		Expiration: &stable.ExpirationPattern{
+			Type: pointer.To(stable.ExpirationPatternType_NoExpiration),
+		},
+	}
+	futureSchedule := &stable.RequestSchedule{
+		StartDateTime: nullable.Value("2026-12-16T14:00:00Z"),
+		Expiration: &stable.ExpirationPattern{
+			Type: pointer.To(stable.ExpirationPatternType_NoExpiration),
+		},
+	}
+	expiredSchedule := &stable.RequestSchedule{
+		StartDateTime: nullable.Value("2026-12-15T10:00:00Z"),
+		Expiration: &stable.ExpirationPattern{
+			Type:        pointer.To(stable.ExpirationPatternType_AfterDateTime),
+			EndDateTime: nullable.Value("2026-12-16T11:00:00Z"),
+		},
+	}
+
+	cases := []struct {
+		name      string
+		status    string
+		action    *stable.ScheduleRequestActions
+		createdAt string
+		schedule  *stable.RequestSchedule
+		want      bool
+	}{
+		{
+			name:      "removal action adminRemove is never retained",
+			status:    PrivilegedAccessGroupScheduleRequestStatusPendingApproval,
+			action:    &adminRemove,
+			createdAt: now.Add(-1 * time.Minute).Format(time.RFC3339),
+			schedule:  futureSchedule,
+			want:      false,
+		},
+		{
+			name:      "removal action selfDeactivate is never retained",
+			status:    PrivilegedAccessGroupScheduleRequestStatusGranted,
+			action:    &selfDeactivate,
+			createdAt: now.Add(-1 * time.Minute).Format(time.RFC3339),
+			schedule:  pastSchedule,
+			want:      false,
+		},
+		{
+			name:      "expired schedule is never retained even when pending",
+			status:    PrivilegedAccessGroupScheduleRequestStatusPendingApproval,
+			action:    &adminAssign,
+			createdAt: now.Add(-1 * time.Minute).Format(time.RFC3339),
+			schedule:  expiredSchedule,
+			want:      false,
+		},
+		{
+			name:      "pending approval request is retained",
+			status:    PrivilegedAccessGroupScheduleRequestStatusPendingApproval,
+			action:    &adminAssign,
+			createdAt: now.Add(-30 * time.Minute).Format(time.RFC3339),
+			schedule:  pastSchedule,
+			want:      true,
+		},
+		{
+			name:      "pending schedule creation request is retained",
+			status:    PrivilegedAccessGroupScheduleRequestStatusPendingScheduleCreation,
+			action:    &adminAssign,
+			createdAt: now.Add(-30 * time.Minute).Format(time.RFC3339),
+			schedule:  pastSchedule,
+			want:      true,
+		},
+		{
+			name:      "Granted with recent createdDateTime (<10m) is retained",
+			status:    PrivilegedAccessGroupScheduleRequestStatusGranted,
+			action:    &adminAssign,
+			createdAt: now.Add(-5 * time.Minute).Format(time.RFC3339),
+			schedule:  pastSchedule,
+			want:      true,
+		},
+		{
+			name:      "Granted created exactly 10m ago with past start is not retained",
+			status:    PrivilegedAccessGroupScheduleRequestStatusGranted,
+			action:    &adminAssign,
+			createdAt: now.Add(-10 * time.Minute).Format(time.RFC3339),
+			schedule:  pastSchedule,
+			want:      false,
+		},
+		{
+			name:      "Granted created >10m ago with past start is not retained",
+			status:    PrivilegedAccessGroupScheduleRequestStatusGranted,
+			action:    &adminAssign,
+			createdAt: now.Add(-20 * time.Minute).Format(time.RFC3339),
+			schedule:  pastSchedule,
+			want:      false,
+		},
+		{
+			name:      "Granted created >10m ago with future start is retained",
+			status:    PrivilegedAccessGroupScheduleRequestStatusGranted,
+			action:    &adminAssign,
+			createdAt: now.Add(-2 * time.Hour).Format(time.RFC3339),
+			schedule:  futureSchedule,
+			want:      true,
+		},
+		{
+			name:      "Granted with missing createdDateTime and no future start is not retained",
+			status:    PrivilegedAccessGroupScheduleRequestStatusGranted,
+			action:    &adminAssign,
+			createdAt: "",
+			schedule:  pastSchedule,
+			want:      false,
+		},
+		{
+			name:      "ScheduleCreated with future start is retained",
+			status:    PrivilegedAccessGroupScheduleRequestStatusScheduleCreated,
+			action:    &adminAssign,
+			createdAt: now.Add(-2 * time.Hour).Format(time.RFC3339),
+			schedule:  futureSchedule,
+			want:      true,
+		},
+		{
+			name:      "ScheduleCreated with past start is not retained",
+			status:    PrivilegedAccessGroupScheduleRequestStatusScheduleCreated,
+			action:    &adminAssign,
+			createdAt: now.Add(-2 * time.Minute).Format(time.RFC3339),
+			schedule:  pastSchedule,
+			want:      false,
+		},
+		{
+			name:      "ScheduleCreated with nil scheduleInfo is not retained",
+			status:    PrivilegedAccessGroupScheduleRequestStatusScheduleCreated,
+			action:    &adminAssign,
+			createdAt: now.Add(-2 * time.Minute).Format(time.RFC3339),
+			schedule:  nil,
+			want:      false,
+		},
+		{
+			name:      "Provisioned without visible schedule is not retained",
+			status:    PrivilegedAccessGroupScheduleRequestStatusProvisioned,
+			action:    &adminAssign,
+			createdAt: now.Add(-1 * time.Minute).Format(time.RFC3339),
+			schedule:  pastSchedule,
+			want:      false,
+		},
+		{
+			name:      "Denied is not retained",
+			status:    PrivilegedAccessGroupScheduleRequestStatusDenied,
+			action:    &adminAssign,
+			createdAt: now.Add(-1 * time.Minute).Format(time.RFC3339),
+			schedule:  futureSchedule,
+			want:      false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldRetainRequestWithoutSchedule(tc.status, tc.action, tc.createdAt, tc.schedule, now); got != tc.want {
+				t.Fatalf("shouldRetainRequestWithoutSchedule(%q) = %v, want %v", tc.status, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsRemovalNotFoundError(t *testing.T) {
+	makeOData := func(code string) *odata.OData {
+		return &odata.OData{Error: &odata.Error{Code: pointer.To(code)}}
+	}
+
+	cases := []struct {
+		name string
+		o    *odata.OData
+		err  error
+		want bool
+	}{
+		{"RoleAssignmentDoesNotExist code", makeOData("RoleAssignmentDoesNotExist"), nil, true},
+		{"RoleEligibilityDoesNotExist code mixed case", makeOData("  roleEligibilityDoesNotExist "), nil, true},
+		{"ResourceNotFound code", makeOData("ResourceNotFound"), nil, true},
+		{"ScheduleNotFound code", makeOData("ScheduleNotFound"), nil, true},
+		{"DirectoryObjectNotFound code", makeOData("DirectoryObjectNotFound"), nil, true},
+		{"ActiveDurationTooShort code must fail closed", makeOData("ActiveDurationTooShort"), errors.New("RoleAssignmentDoesNotExist"), false},
+		{"ActiveDurationTooShort in err message must fail closed", nil, errors.New("ActiveDurationTooShort: assignment too new"), false},
+		{"fallback err string RoleAssignmentDoesNotExist", nil, errors.New("unexpected status 400: RoleAssignmentDoesNotExist"), true},
+		{"fallback err string RoleEligibilityDoesNotExist", nil, errors.New("unexpected status 400: RoleEligibilityDoesNotExist"), true},
+		{"arbitrary policy error fails closed", makeOData("ValidationError"), errors.New("invalid request"), false},
+		{"nil odata and nil err fails closed", nil, nil, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRemovalNotFoundError(tc.o, tc.err); got != tc.want {
+				t.Fatalf("isRemovalNotFoundError() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Regression test for Opus sign-off M2 / final L1:
+// When Update submits adminUpdate and Graph returns a new targetScheduleId that
+// later transitions to a terminal failure (Denied/Failed), Update MUST return an
+// error AND restore the prior active schedule ID in Terraform state.
+func TestPrivilegedAccessGroupSchedule_UpdateRestoresIDOnTerminalFailure(t *testing.T) {
+	t.Run("assignment schedule", func(t *testing.T) {
+		groupID := makeUUID(181, 1)
+		principalID := makeUUID(182, 1)
+		oldGUID := makeUUID(183, 1)
+		newGUID := makeUUID(184, 1)
+		oldID := fmt.Sprintf("%s_member_%s", groupID, oldGUID)
+		newID := fmt.Sprintf("%s_member_%s", groupID, newGUID)
+		reqID := makeUUID(185, 1)
+
+		var reqPolls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests":
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":               reqID,
+					"action":           "adminUpdate",
+					"targetScheduleId": newID,
+					"status":           PrivilegedAccessGroupScheduleRequestStatusPendingProvisioning,
+				})
+
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/"+reqID:
+				status := PrivilegedAccessGroupScheduleRequestStatusPendingProvisioning
+				if reqPolls.Add(1) >= 2 {
+					status = PrivilegedAccessGroupScheduleRequestStatusDenied
+				}
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":               reqID,
+					"action":           "adminUpdate",
+					"targetScheduleId": newID,
+					"status":           status,
+				})
+
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules/"+newID:
+				w.WriteHeader(http.StatusNotFound)
+
+			default:
+				t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		wrapper := sdk.NewResourceWrapper(PrivilegedAccessGroupAssignmentScheduleResource{})
+		res, err := wrapper.Resource()
+		if err != nil {
+			t.Fatalf("wrapping resource: %v", err)
+		}
+		meta := buildMockIGClient(t, srv, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+			"group_id":             groupID,
+			"principal_id":         principalID,
+			"assignment_type":      "member",
+			"permanent_assignment": true,
+		})
+		d.SetId(oldID)
+
+		diags := res.UpdateContext(ctx, d, meta)
+		if !diags.HasError() {
+			t.Fatalf("expected Update to fail when async request becomes Denied")
+		}
+		if got := d.Id(); got != oldID {
+			t.Fatalf("expected Update to restore old schedule ID %q on Denied failure, got %q", oldID, got)
+		}
+	})
+
+	t.Run("eligibility schedule", func(t *testing.T) {
+		groupID := makeUUID(186, 1)
+		principalID := makeUUID(187, 1)
+		oldGUID := makeUUID(188, 1)
+		newGUID := makeUUID(189, 1)
+		oldID := fmt.Sprintf("%s_member_%s", groupID, oldGUID)
+		newID := fmt.Sprintf("%s_member_%s", groupID, newGUID)
+		reqID := makeUUID(190, 1)
+
+		var reqPolls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/eligibilityScheduleRequests":
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":               reqID,
+					"action":           "adminUpdate",
+					"targetScheduleId": newID,
+					"status":           PrivilegedAccessGroupScheduleRequestStatusPendingProvisioning,
+				})
+
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/eligibilityScheduleRequests/"+reqID:
+				status := PrivilegedAccessGroupScheduleRequestStatusPendingProvisioning
+				if reqPolls.Add(1) >= 2 {
+					status = PrivilegedAccessGroupScheduleRequestStatusFailed
+				}
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":               reqID,
+					"action":           "adminUpdate",
+					"targetScheduleId": newID,
+					"status":           status,
+				})
+
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/eligibilitySchedules/"+newID:
+				w.WriteHeader(http.StatusNotFound)
+
+			default:
+				t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		wrapper := sdk.NewResourceWrapper(PrivilegedAccessGroupEligibilityScheduleResource{})
+		res, err := wrapper.Resource()
+		if err != nil {
+			t.Fatalf("wrapping resource: %v", err)
+		}
+		meta := buildMockIGClient(t, srv, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+			"group_id":             groupID,
+			"principal_id":         principalID,
+			"assignment_type":      "member",
+			"permanent_assignment": true,
+		})
+		d.SetId(oldID)
+
+		diags := res.UpdateContext(ctx, d, meta)
+		if !diags.HasError() {
+			t.Fatalf("expected eligibility Update to fail when async request becomes Failed")
+		}
+		if got := d.Id(); got != oldID {
+			t.Fatalf("expected eligibility Update to restore old schedule ID %q on Failed failure, got %q", oldID, got)
+		}
+	})
+}
+
+// End-to-end eligibility schedule parity tests:
+// - Read retains recent (<10m) Granted request when schedule GET is 404, but drops stale (>10m) Granted.
+// - Read marks status=Revoked schedule gone.
+// - Delete fails closed on 400 ActiveDurationTooShort.
+// - Delete waits on Granted -> Provisioned then issues adminRemove.
+// - Delete cancels PendingApproval via /cancel using the request UUID.
+func TestPrivilegedAccessGroupEligibilitySchedule_SafetyLifecycle(t *testing.T) {
+	groupID := makeUUID(191, 1)
+	principalID := makeUUID(192, 1)
+	schedGUID := makeUUID(193, 1)
+	fullID := fmt.Sprintf("%s_member_%s", groupID, schedGUID)
+	reqID := makeUUID(194, 1)
+
+	// 1=readRecentGranted, 2=readStaleGranted, 3=readRevoked, 4=deleteActiveDurationTooShort, 5=deleteGrantedWait, 6=deleteCancelPending
+	var scenario atomic.Int32
+	var grantedPolls atomic.Int32
+	var revokedCalled, canceledCalled atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/eligibilitySchedules":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"value": []interface{}{}})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/eligibilitySchedules/"+fullID:
+			if scenario.Load() == 3 {
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"id":          fullID,
+					"groupId":     groupID,
+					"principalId": principalID,
+					"accessId":    "member",
+					"status":      "Revoked",
+					"scheduleInfo": map[string]interface{}{
+						"startDateTime": "2026-01-01T00:00:00Z",
+						"expiration":    map[string]interface{}{"type": "noExpiration"},
+					},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/eligibilityScheduleRequests":
+			switch scenario.Load() {
+			case 1:
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"value": []map[string]interface{}{
+						{
+							"id":               reqID,
+							"action":           "adminAssign",
+							"groupId":          groupID,
+							"principalId":      principalID,
+							"accessId":         "member",
+							"targetScheduleId": fullID,
+							"createdDateTime":  time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339),
+							"status":           PrivilegedAccessGroupScheduleRequestStatusGranted,
+							"scheduleInfo": map[string]interface{}{
+								"startDateTime": time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339),
+								"expiration":    map[string]interface{}{"type": "noExpiration"},
+							},
+						},
+					},
+				})
+			case 2:
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"value": []map[string]interface{}{
+						{
+							"id":               reqID,
+							"action":           "adminAssign",
+							"groupId":          groupID,
+							"principalId":      principalID,
+							"accessId":         "member",
+							"targetScheduleId": fullID,
+							"createdDateTime":  time.Now().UTC().Add(-30 * time.Minute).Format(time.RFC3339),
+							"status":           PrivilegedAccessGroupScheduleRequestStatusGranted,
+							"scheduleInfo": map[string]interface{}{
+								"startDateTime": time.Now().UTC().Add(-30 * time.Minute).Format(time.RFC3339),
+								"expiration":    map[string]interface{}{"type": "noExpiration"},
+							},
+						},
+					},
+				})
+			case 4:
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"value": []map[string]interface{}{
+						{"id": reqID, "action": "adminAssign", "targetScheduleId": fullID, "createdDateTime": "2026-12-15T00:00:00Z", "status": "Provisioned"},
+					},
+				})
+			case 5:
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"value": []map[string]interface{}{
+						{"id": reqID, "action": "adminAssign", "targetScheduleId": fullID, "createdDateTime": "2026-12-15T00:00:00Z", "status": "Granted"},
+					},
+				})
+			case 6:
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"value": []map[string]interface{}{
+						{"id": reqID, "action": "adminAssign", "targetScheduleId": fullID, "createdDateTime": "2026-12-15T00:00:00Z", "status": "PendingApproval"},
+					},
+				})
+			}
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/eligibilityScheduleRequests/"+reqID:
+			status := "Granted"
+			if grantedPolls.Add(1) >= 2 {
+				status = "Provisioned"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":               reqID,
+				"targetScheduleId": fullID,
+				"status":           status,
+			})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/eligibilityScheduleRequests":
+			if scenario.Load() == 4 {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"error": map[string]interface{}{"code": "ActiveDurationTooShort", "message": "too recent"},
+				})
+				return
+			}
+			revokedCalled.Store(true)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id":               makeUUID(195, 1),
+				"action":           "adminRemove",
+				"targetScheduleId": fullID,
+				"status":           "Revoked",
+			})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.0/identityGovernance/privilegedAccess/group/eligibilityScheduleRequests/"+reqID+"/cancel":
+			canceledCalled.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	wrapper := sdk.NewResourceWrapper(PrivilegedAccessGroupEligibilityScheduleResource{})
+	res, err := wrapper.Resource()
+	if err != nil {
+		t.Fatalf("wrapping resource: %v", err)
+	}
+	meta := buildMockIGClient(t, srv, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	makeData := func() *schema.ResourceData {
+		d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+			"group_id":             groupID,
+			"principal_id":         principalID,
+			"assignment_type":      "member",
+			"permanent_assignment": true,
+		})
+		d.SetId(fullID)
+		return d
+	}
+
+	// 1. Recent (<10m) Granted request with 404 schedule is retained in state.
+	scenario.Store(1)
+	d1 := makeData()
+	if diags := res.ReadContext(ctx, d1, meta); diags.HasError() {
+		t.Fatalf("Read(recent Granted) failed: %v", diags)
+	}
+	if d1.Id() != fullID {
+		t.Fatalf("expected recent Granted request to be retained with ID %q, got %q", fullID, d1.Id())
+	}
+
+	// 2. Stale (>10m) Granted request with 404 schedule is marked gone.
+	scenario.Store(2)
+	meta.IdentityGovernance.EligibilityScheduleCache.InvalidateAll()
+	d2 := makeData()
+	if diags := res.ReadContext(ctx, d2, meta); diags.HasError() {
+		t.Fatalf("Read(stale Granted) failed: %v", diags)
+	}
+	if d2.Id() != "" {
+		t.Fatalf("expected stale Granted request to be marked gone, got ID %q", d2.Id())
+	}
+
+	// 3. Revoked schedule status is marked gone.
+	scenario.Store(3)
+	meta.IdentityGovernance.EligibilityScheduleCache.InvalidateAll()
+	d3 := makeData()
+	if diags := res.ReadContext(ctx, d3, meta); diags.HasError() {
+		t.Fatalf("Read(Revoked) failed: %v", diags)
+	}
+	if d3.Id() != "" {
+		t.Fatalf("expected Revoked eligibility schedule to be marked gone, got ID %q", d3.Id())
+	}
+
+	// 4. Delete fails closed on ActiveDurationTooShort.
+	scenario.Store(4)
+	if diags := res.DeleteContext(ctx, makeData(), meta); !diags.HasError() {
+		t.Fatalf("expected eligibility Delete to fail on ActiveDurationTooShort")
+	}
+
+	// 5. Delete polls Granted -> Provisioned and revokes strictly.
+	scenario.Store(5)
+	if diags := res.DeleteContext(ctx, makeData(), meta); diags.HasError() {
+		t.Fatalf("expected Granted -> Provisioned eligibility Delete to succeed: %v", diags)
+	}
+	if !revokedCalled.Load() {
+		t.Fatalf("expected adminRemove to be called after Granted -> Provisioned")
+	}
+
+	// 6. Delete cancels PendingApproval via /cancel using request UUID.
+	scenario.Store(6)
+	if diags := res.DeleteContext(ctx, makeData(), meta); diags.HasError() {
+		t.Fatalf("expected PendingApproval eligibility Delete to cancel cleanly: %v", diags)
+	}
+	if !canceledCalled.Load() {
+		t.Fatalf("expected /cancel endpoint to be called for PendingApproval eligibility request")
 	}
 }

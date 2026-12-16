@@ -518,3 +518,156 @@ func TestThrottlingTransport_BucketIsolationCappedCooldownAndBodyClose(t *testin
 		t.Fatalf("expected unowned req.Body to be closed on early exit before dispatch")
 	}
 }
+
+func TestThrottlingTransport_LocalRetryAfterSleepAndDeadlineFastFail(t *testing.T) {
+	t.Run("sleeps full Retry-After locally while capping shared cooldown at MaxBackoff", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.Header().Set("Retry-After", "45")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		var mu sync.Mutex
+		var sleeps []time.Duration
+		tr := NewThrottlingTransport(srv.Client().Transport, ThrottlingTransportOptions{
+			MaxConcurrency: 4,
+			MinConcurrency: 1,
+			MaxBackoff:     5 * time.Second,
+			MaxJitter:      0,
+			Sleep: func(ctx context.Context, d time.Duration) error {
+				mu.Lock()
+				sleeps = append(sleeps, d)
+				mu.Unlock()
+				return ctx.Err()
+			},
+		})
+
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules/s1", nil)
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("RoundTrip failed: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 after retry, got %d", resp.StatusCode)
+		}
+		if attempts.Load() != 2 {
+			t.Fatalf("expected 2 attempts, got %d", attempts.Load())
+		}
+
+		// Shared bucket cooldown must remain capped at MaxBackoff (5s), never 45s.
+		if rem := tr.bucket("pim_group_schedules").remainingCooldown(time.Now()); rem > 6*time.Second {
+			t.Fatalf("expected shared cooldown <= 5s, got %v", rem)
+		}
+
+		// Local sleep must honor the full 45s Retry-After (not just the excess).
+		mu.Lock()
+		defer mu.Unlock()
+		foundFullRetryAfter := false
+		for _, d := range sleeps {
+			if d == 45*time.Second {
+				foundFullRetryAfter = true
+				break
+			}
+		}
+		if !foundFullRetryAfter {
+			t.Fatalf("expected a local sleep of exactly 45s for Retry-After=45, got sleeps=%v", sleeps)
+		}
+	})
+
+	t.Run("returns 429 immediately when Retry-After exceeds remaining context deadline", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.Header().Set("Retry-After", "1800")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"code":"TooManyRequests"}}`))
+		}))
+		defer srv.Close()
+
+		var sleepCalled atomic.Bool
+		tr := NewThrottlingTransport(srv.Client().Transport, ThrottlingTransportOptions{
+			MaxConcurrency: 4,
+			MinConcurrency: 1,
+			MaxBackoff:     5 * time.Second,
+			MaxJitter:      0,
+			Sleep: func(ctx context.Context, d time.Duration) error {
+				sleepCalled.Store(true)
+				return sleepWithContext(ctx, d)
+			},
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules/s1", nil)
+		start := time.Now()
+		resp, err := tr.RoundTrip(req)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("expected immediate 429 response, got error: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("expected 429, got %d", resp.StatusCode)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("expected 1 attempt without retry, got %d", attempts.Load())
+		}
+		if sleepCalled.Load() {
+			t.Fatalf("expected no sleep when Retry-After exceeds ctx deadline")
+		}
+		if elapsed > 1*time.Second {
+			t.Fatalf("expected fast return, took %v", elapsed)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		if !strings.Contains(string(body), "TooManyRequests") {
+			t.Fatalf("expected original 429 body intact, got %q", string(body))
+		}
+	})
+}
+
+func TestThrottlingTransport_BucketClassificationAndSleepWithContext(t *testing.T) {
+	defaults := DefaultThrottlingTransportOptions()
+	if defaults.MaxConcurrency <= 0 || defaults.MinConcurrency <= 0 || defaults.MaxBackoff <= 0 {
+		t.Fatalf("unexpected default options: %+v", defaults)
+	}
+
+	cases := []struct {
+		path string
+		want string
+	}{
+		{"/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules", "pim_group_schedules"},
+		{"/v1.0/identityGovernance/privilegedAccess/group/eligibilityScheduleRequests", "pim_group_schedules"},
+		{"/v1.0/policies/roleManagementPolicyAssignments", "pim_role_policies"},
+		{"/v1.0/policies/roleManagementPolicies/Group_1_2", "pim_role_policies"},
+		{"/beta/groups/g1/members", "graph_default"},
+		{"/v1.0/servicePrincipals/sp1/appRoleAssignedTo", "graph_default"},
+	}
+	for _, tc := range cases {
+		req, _ := http.NewRequest(http.MethodGet, "https://graph.microsoft.com"+tc.path, nil)
+		if got := bucketForRequest(req); got != tc.want {
+			t.Errorf("bucketForRequest(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+	if got := bucketForRequest(nil); got != "graph_default" {
+		t.Errorf("bucketForRequest(nil) = %q, want graph_default", got)
+	}
+
+	if err := sleepWithContext(context.Background(), 0); err != nil {
+		t.Fatalf("sleepWithContext(0) unexpected err: %v", err)
+	}
+	if err := sleepWithContext(context.Background(), 5*time.Millisecond); err != nil {
+		t.Fatalf("sleepWithContext(5ms) unexpected err: %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := sleepWithContext(canceledCtx, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}

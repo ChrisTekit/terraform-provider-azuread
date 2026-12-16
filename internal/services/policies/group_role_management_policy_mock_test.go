@@ -796,3 +796,255 @@ func TestGroupRoleManagementPolicy_PartialMergeAndMissingODataTypeFallback(t *te
 		t.Fatalf("expected disabled approval rule to skip non-user/group stage comparison")
 	}
 }
+
+func TestPolicyRuleMatches_ApprovalNotificationAuthContextAndUnknownFailClosed(t *testing.T) {
+	userA := "44444444-4444-4444-4444-444444444444"
+	groupB := "55555555-5555-5555-5555-555555555555"
+	userC := "66666666-6666-6666-6666-666666666666"
+
+	// Approval stages: unordered & case-insensitive UUID match when enabled.
+	gotStages := []stable.UnifiedApprovalStage{{
+		PrimaryApprovers: pointer.To([]stable.SubjectSet{
+			stable.GroupMembers{GroupId: nullable.Value(strings.ToUpper(groupB))},
+			stable.SingleUser{UserId: nullable.Value(strings.ToUpper(userA))},
+		}),
+	}}
+	wantStages := []stable.UnifiedApprovalStage{{
+		PrimaryApprovers: pointer.To([]stable.SubjectSet{
+			stable.SingleUser{UserId: nullable.Value(userA)},
+			stable.GroupMembers{GroupId: nullable.Value(groupB)},
+		}),
+	}}
+	mismatchStages := []stable.UnifiedApprovalStage{{
+		PrimaryApprovers: pointer.To([]stable.SubjectSet{
+			stable.SingleUser{UserId: nullable.Value(userC)},
+			stable.GroupMembers{GroupId: nullable.Value(groupB)},
+		}),
+	}}
+	unknownApproverStages := []stable.UnifiedApprovalStage{{
+		PrimaryApprovers: pointer.To([]stable.SubjectSet{
+			stable.RequestorManager{},
+		}),
+	}}
+
+	if !policyRuleMatches(
+		stable.UnifiedRoleManagementPolicyApprovalRule{Setting: &stable.ApprovalSettings{IsApprovalRequired: nullable.Value(true), ApprovalStages: &gotStages}},
+		stable.UnifiedRoleManagementPolicyApprovalRule{Setting: &stable.ApprovalSettings{IsApprovalRequired: nullable.Value(true), ApprovalStages: &wantStages}},
+	) {
+		t.Fatalf("expected approval stages to match regardless of approver order/case")
+	}
+	if policyRuleMatches(
+		stable.UnifiedRoleManagementPolicyApprovalRule{Setting: &stable.ApprovalSettings{IsApprovalRequired: nullable.Value(true), ApprovalStages: &gotStages}},
+		stable.UnifiedRoleManagementPolicyApprovalRule{Setting: &stable.ApprovalSettings{IsApprovalRequired: nullable.Value(true), ApprovalStages: &mismatchStages}},
+	) {
+		t.Fatalf("expected mismatched approver stage to return false")
+	}
+	if policyRuleMatches(
+		stable.UnifiedRoleManagementPolicyApprovalRule{Setting: &stable.ApprovalSettings{IsApprovalRequired: nullable.Value(true), ApprovalStages: &unknownApproverStages}},
+		stable.UnifiedRoleManagementPolicyApprovalRule{Setting: &stable.ApprovalSettings{IsApprovalRequired: nullable.Value(true), ApprovalStages: &unknownApproverStages}},
+	) {
+		t.Fatalf("expected unknown approver subjectSet to fail closed when approval is required")
+	}
+	if policyRuleMatches(
+		stable.UnifiedRoleManagementPolicyApprovalRule{Setting: nil},
+		stable.UnifiedRoleManagementPolicyApprovalRule{Setting: &stable.ApprovalSettings{IsApprovalRequired: nullable.Value(true)}},
+	) {
+		t.Fatalf("expected nil got.Setting to return false")
+	}
+
+	// Notification rules: level, default recipients, notificationType, recipientType, and case-insensitive emails.
+	notifGot := stable.UnifiedRoleManagementPolicyNotificationRule{
+		IsDefaultRecipientsEnabled: nullable.Value(true),
+		NotificationLevel:          nullable.Value("All"),
+		NotificationType:           nullable.Value("Email"),
+		RecipientType:              nullable.Value("Admin"),
+		NotificationRecipients:     pointer.To([]string{"a@example.com", "b@example.com"}),
+	}
+	notifWantMatch := stable.UnifiedRoleManagementPolicyNotificationRule{
+		IsDefaultRecipientsEnabled: nullable.Value(true),
+		NotificationLevel:          nullable.Value("All"),
+		NotificationType:           nullable.Value("Email"),
+		RecipientType:              nullable.Value("Admin"),
+		NotificationRecipients:     pointer.To([]string{"B@EXAMPLE.COM", "a@example.com"}),
+	}
+	notifWantBadLevel := notifWantMatch
+	notifWantBadLevel.NotificationLevel = nullable.Value("Critical")
+	notifWantBadRecip := notifWantMatch
+	notifWantBadRecip.NotificationRecipients = pointer.To([]string{"a@example.com"})
+
+	if !policyRuleMatches(notifGot, notifWantMatch) {
+		t.Fatalf("expected notification rule match")
+	}
+	if policyRuleMatches(notifGot, notifWantBadLevel) {
+		t.Fatalf("expected mismatched notification level to fail")
+	}
+	if policyRuleMatches(notifGot, notifWantBadRecip) {
+		t.Fatalf("expected mismatched notification recipients to fail")
+	}
+
+	// Auth context: enabled checks claimValue; disabled ignores stale claimValue.
+	if !policyRuleMatches(
+		stable.UnifiedRoleManagementPolicyAuthenticationContextRule{IsEnabled: nullable.Value(true), ClaimValue: nullable.Value("c1")},
+		stable.UnifiedRoleManagementPolicyAuthenticationContextRule{IsEnabled: nullable.Value(true), ClaimValue: nullable.Value("c1")},
+	) {
+		t.Fatalf("expected matching auth context rule")
+	}
+	if policyRuleMatches(
+		stable.UnifiedRoleManagementPolicyAuthenticationContextRule{IsEnabled: nullable.Value(true), ClaimValue: nullable.Value("c2")},
+		stable.UnifiedRoleManagementPolicyAuthenticationContextRule{IsEnabled: nullable.Value(true), ClaimValue: nullable.Value("c1")},
+	) {
+		t.Fatalf("expected mismatched auth context claimValue to fail")
+	}
+	if !policyRuleMatches(
+		stable.UnifiedRoleManagementPolicyAuthenticationContextRule{IsEnabled: nullable.Value(false), ClaimValue: nullable.Value("stale")},
+		stable.UnifiedRoleManagementPolicyAuthenticationContextRule{IsEnabled: nullable.Value(false)},
+	) {
+		t.Fatalf("expected disabled auth context rule to ignore stale claimValue")
+	}
+
+	// Unrecognized / raw base rule MUST fail closed.
+	raw := stable.RawUnifiedRoleManagementPolicyRuleImpl{}
+	if policyRuleMatches(raw, raw) {
+		t.Fatalf("expected unrecognized rule type to fail closed")
+	}
+}
+
+func TestGroupRoleManagementPolicy_ApprovalAndNotificationCreateAndNoOpSkip(t *testing.T) {
+	groupID := "99999999-1111-1111-1111-111111111111"
+	policyGUID := "99999999-2222-2222-2222-222222222222"
+	fullID := fmt.Sprintf("Group_%s_%s", groupID, policyGUID)
+	approverUser := "99999999-3333-3333-3333-333333333333"
+	approverGroup := "99999999-4444-4444-4444-444444444444"
+
+	var mu sync.Mutex
+	liveRules := makeMockPolicyRulesJSON(false, "PT8H", approverUser, approverGroup)
+	// Give the existing notification rule a target so we verify expandNotificationSettings preserves it.
+	liveRules[7]["target"] = map[string]interface{}{"caller": "Admin", "operations": []string{"All"}, "level": "Assignment"}
+
+	var patchCalls atomic.Int32
+	var sawNotifTargetPreserved atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/policies/roleManagementPolicyAssignments":
+			mu.Lock()
+			rulesCopy := append([]map[string]interface{}(nil), liveRules...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"value": []map[string]interface{}{
+					{
+						"id":               fullID + "_member",
+						"policyId":         fullID,
+						"roleDefinitionId": "member",
+						"scopeId":          groupID,
+						"scopeType":        "Group",
+						"policy": map[string]interface{}{
+							"id":        fullID,
+							"scopeId":   groupID,
+							"scopeType": "Group",
+							"rules":     rulesCopy,
+						},
+					},
+				},
+			})
+
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1.0/policies/roleManagementPolicies/"+fullID:
+			patchCalls.Add(1)
+			var payload struct {
+				Rules []map[string]interface{} `json:"rules"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decoding PATCH body: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			for _, incoming := range payload.Rules {
+				id, _ := incoming["id"].(string)
+				if id == "Notification_Admin_Admin_Assignment" {
+					if target, ok := incoming["target"].(map[string]interface{}); ok && target["caller"] == "Admin" {
+						sawNotifTargetPreserved.Store(true)
+					}
+				}
+				for i, existing := range liveRules {
+					if existing["id"] == id {
+						liveRules[i] = incoming
+						break
+					}
+				}
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	wrapper := sdk.NewResourceWrapper(GroupRoleManagementPolicyResource{})
+	res, err := wrapper.Resource()
+	if err != nil {
+		t.Fatalf("wrapping resource: %v", err)
+	}
+	meta := buildMockPoliciesClient(t, srv, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cfg := map[string]interface{}{
+		"group_id": groupID,
+		"role_id":  "member",
+		"activation_rules": []interface{}{
+			map[string]interface{}{
+				"maximum_duration": "PT8H",
+				"require_approval": true,
+				"approval_stage": []interface{}{
+					map[string]interface{}{
+						"primary_approver": []interface{}{
+							map[string]interface{}{"object_id": approverUser, "type": "singleUser"},
+							map[string]interface{}{"object_id": approverGroup, "type": "groupMembers"},
+						},
+					},
+				},
+			},
+		},
+		"notification_rules": []interface{}{
+			map[string]interface{}{
+				"active_assignments": []interface{}{
+					map[string]interface{}{
+						"admin_notifications": []interface{}{
+							map[string]interface{}{
+								"default_recipients":    false,
+								"notification_level":    "Critical",
+								"additional_recipients": []interface{}{"Ops@Example.com", "sec@example.com"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	// 1. First Create patches approval + notification rules and verifies them.
+	d1 := schema.TestResourceDataRaw(t, res.Schema, cfg)
+	if diags := res.CreateContext(ctx, d1, meta); diags.HasError() {
+		t.Fatalf("Create failed: %v", diags)
+	}
+	if patchCalls.Load() != 1 {
+		t.Fatalf("expected 1 PATCH on Create, got %d", patchCalls.Load())
+	}
+	if !sawNotifTargetPreserved.Load() {
+		t.Fatalf("expected expandNotificationSettings to preserve existing rule target on PATCH")
+	}
+
+	// 2. Re-applying identical config (already live on Graph) must skip PATCH completely.
+	d2 := schema.TestResourceDataRaw(t, res.Schema, cfg)
+	if diags := res.CreateContext(ctx, d2, meta); diags.HasError() {
+		t.Fatalf("No-op Create failed: %v", diags)
+	}
+	if patchCalls.Load() != 1 {
+		t.Fatalf("expected no-op Create to skip PATCH (total still 1), got %d", patchCalls.Load())
+	}
+}
